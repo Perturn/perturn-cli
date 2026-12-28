@@ -8,13 +8,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use futures_util::future::join_all;
-use perturn_auth::ApprovalPolicy;
+use perturn_auth::{ApprovalPolicy, LocalDlpConfig};
 use perturn_llm::{LlmProvider, LlmRequest, StreamEvent, ToolDeclaration};
 use perturn_protocol::{
-    AgentEvent, AttentionState, ContentBlock, ContextBudget, Message, Role, TokenUsage,
-    ToolImageAttachment, ToolResultContent, TurnMode, WireProtocol,
+    AgentEvent, AttentionState, ContentBlock, ContextBudget, Message, NotifyLevel, ReasoningEffort,
+    Role, TokenUsage, ToolImageAttachment, ToolResultContent, TurnMode, UiRequest, WireProtocol,
 };
-use perturn_session::SqliteSessionStore;
+use perturn_session::{SessionSummary, SqliteSessionStore};
 use perturn_tools::{ToolContext, ToolOutput, ToolRegistry, UiPromptHandler, summarize_tool_call};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -33,7 +33,9 @@ use crate::memory::{MemoryForgetTool, MemorySaveTool, MemoryStore};
 use crate::permissions::{
     PermissionRulesConfig, RuleVerdict, evaluate_tool_call, is_high_risk_tool_call,
 };
+use crate::redact::SecretRedactor;
 use crate::rules::RulesAndSkills;
+use crate::skill_tool::LoadSkillTool;
 use crate::subagent::{SubagentRuntime, TaskTool, TasksTool};
 use crate::telemetry::OtlpTracer;
 
@@ -76,6 +78,9 @@ pub struct AgentSession {
     plugin_prompt_extra: Option<String>,
     tracer: OtlpTracer,
     turn_system_note: Option<String>,
+    reasoning_effort: Option<ReasoningEffort>,
+    fast_model: Option<String>,
+    redactor: SecretRedactor,
 }
 
 impl AgentSession {
@@ -112,6 +117,7 @@ impl AgentSession {
         base_tool_ctx.ui_handler.clone_from(&opts.ui_handler);
 
         let rules = RulesAndSkills::discover(&opts.workspace, opts.home_dir.as_deref());
+        tools.register(Arc::new(LoadSkillTool::new(Arc::new(rules.clone()))));
         let subagents = if opts.enable_subagents {
             let rt = Arc::new(SubagentRuntime::new(
                 session_id,
@@ -140,6 +146,8 @@ impl AgentSession {
         tools.register(Arc::new(MemorySaveTool::new(Arc::clone(&memory))));
         tools.register(Arc::new(MemoryForgetTool::new(Arc::clone(&memory))));
 
+        let is_perturn = opts.provider.eq_ignore_ascii_case("perturn");
+        let redactor = SecretRedactor::for_provider(&LocalDlpConfig::default(), is_perturn);
         let approvals = ApprovalEngine::new(opts.approval_policy);
         Ok(Self {
             session_id,
@@ -160,6 +168,9 @@ impl AgentSession {
             plugin_prompt_extra: None,
             tracer: OtlpTracer::from_env(),
             turn_system_note: None,
+            reasoning_effort: None,
+            fast_model: None,
+            redactor,
         })
     }
 
@@ -184,6 +195,114 @@ impl AgentSession {
         if let Some(sub) = &self.subagents {
             sub.set_model(self.opts.model.clone());
         }
+    }
+
+    pub const fn reasoning_effort(&self) -> Option<ReasoningEffort> {
+        self.reasoning_effort
+    }
+
+    pub fn set_reasoning_effort(&mut self, effort: Option<ReasoningEffort>) {
+        self.reasoning_effort = effort;
+    }
+
+    pub fn set_fast_model(&mut self, model: Option<String>) {
+        self.fast_model = model.and_then(|m| {
+            let trimmed = m.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+    }
+
+    pub fn set_local_dlp(&mut self, config: &LocalDlpConfig) {
+        let is_perturn = self.opts.provider.eq_ignore_ascii_case("perturn");
+        self.redactor = SecretRedactor::for_provider(config, is_perturn);
+    }
+
+    pub fn disable_local_dlp(&mut self) {
+        self.redactor = SecretRedactor::disabled();
+    }
+
+    pub const fn is_redaction_active(&self) -> bool {
+        self.redactor.is_enabled()
+    }
+
+    /// Forks the active SQLite session into a new branch and switches this [`AgentSession`] onto it.
+    pub fn fork_current_session(
+        &mut self,
+        title: Option<&str>,
+    ) -> Result<SessionSummary, CoreError> {
+        let forked = self.store.fork_session(self.session_id, None, title)?;
+        self.session_id = forked.id;
+        let checkpoints_home = self
+            .opts
+            .home_dir
+            .clone()
+            .unwrap_or_else(|| self.opts.workspace.join(".perturn"));
+        self.checkpoints = CheckpointManager::new(&checkpoints_home, &self.session_id.to_string());
+        Ok(forked)
+    }
+
+    /// Renders the current session transcript into a clean Markdown document for `/export`.
+    pub fn export_markdown(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "# Perturn Session `{}`", self.session_id);
+        let _ = writeln!(out, "- **Workspace:** `{}`", self.opts.workspace.display());
+        let _ = writeln!(
+            out,
+            "- **Model:** `{}/{}`",
+            self.opts.provider, self.opts.model
+        );
+        if let Some(effort) = self.reasoning_effort {
+            let _ = writeln!(out, "- **Reasoning Effort:** `{effort}`");
+        }
+        let _ = writeln!(out, "- **Messages:** {}\n", self.history.len());
+        for msg in &self.history {
+            let role = match msg.role {
+                Role::User => "User",
+                Role::Assistant => "Assistant",
+                Role::Tool => "Tool",
+                Role::System => "System",
+            };
+            let _ = writeln!(out, "## {role}\n");
+            for block in &msg.content {
+                match block {
+                    ContentBlock::Text { text } => {
+                        let _ = writeln!(out, "{text}\n");
+                    }
+                    ContentBlock::Thinking { text, .. } if !text.trim().is_empty() => {
+                        let _ = writeln!(
+                            out,
+                            "<details><summary>Thinking</summary>\n\n{text}\n\n</details>\n"
+                        );
+                    }
+                    ContentBlock::Thinking { .. } => {}
+                    ContentBlock::Image { media_type, .. } => {
+                        let _ = writeln!(out, "_[Image attachment: {media_type}]_\n");
+                    }
+                    ContentBlock::ToolUse { name, input, .. } => {
+                        let _ = writeln!(out, "**Tool call:** `{name}`\n```json\n{input}\n```\n");
+                    }
+                    ContentBlock::ToolResult {
+                        content, is_error, ..
+                    } => {
+                        let label = if *is_error {
+                            "Tool error"
+                        } else {
+                            "Tool output"
+                        };
+                        let body: String = content
+                            .iter()
+                            .map(|c| match c {
+                                ToolResultContent::Text { text } => text.as_str(),
+                                ToolResultContent::Image { .. } => "[image]",
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let _ = writeln!(out, "**{label}:**\n```\n{body}\n```\n");
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Queries the active LLM provider for available model IDs (`GET /v1/models`) and merges them
@@ -396,15 +515,20 @@ impl AgentSession {
             BTreeMap::new()
         };
 
+        let compact_model = self
+            .fast_model
+            .clone()
+            .unwrap_or_else(|| self.opts.model.clone());
         let req = LlmRequest {
             provider: self.opts.provider.clone(),
             wire: self.opts.wire,
-            model: self.opts.model.clone(),
+            model: compact_model,
             system_prompt: "Summarize the conversation history below into a concise, factual working memory for continuing the coding task. Preserve file paths, decisions, errors, and open TODOs.".to_string(),
             messages: vec![Message::user_text(transcript)],
             tools: Vec::new(),
             max_tokens: Some(1024),
             extra_headers,
+            reasoning_effort: Some(ReasoningEffort::Off),
         };
 
         let (noop_tx, _noop_rx) = mpsc::unbounded_channel();
@@ -641,7 +765,8 @@ impl AgentSession {
                 break;
             }
 
-            // Lazily activate any path-scoped rules for workspace files touched by this tool batch.
+            // Lazily activate any path-scoped or subdirectory `AGENTS.md`/`CLAUDE.md` rules
+            // for workspace files touched by this tool batch.
             for call in &step.tool_calls {
                 if matches!(call.name.as_str(), "read" | "edit" | "write")
                     && let Some(raw_path) = call.input.get("path").and_then(Value::as_str)
@@ -650,6 +775,17 @@ impl AgentSession {
                         .resolve_workspace_path(raw_path)
                         .map_or_else(|_| raw_path.to_string(), |p| turn_ctx.display_rel(&p));
                     let _ = self.rules.activate_for_path(&rel);
+                } else if call.name == "apply_patch"
+                    && let Some(patch_text) = call.input.get("patch").and_then(Value::as_str)
+                {
+                    for raw_path in
+                        perturn_tools::patch::extract_patch_paths(patch_text).unwrap_or_default()
+                    {
+                        let rel = turn_ctx
+                            .resolve_workspace_path(&raw_path)
+                            .map_or(raw_path, |p| turn_ctx.display_rel(&p));
+                        let _ = self.rules.activate_for_path(&rel);
+                    }
                 }
             }
 
@@ -736,6 +872,7 @@ impl AgentSession {
             tools,
             max_tokens: None,
             extra_headers,
+            reasoning_effort: self.reasoning_effort,
         }
     }
 
@@ -1074,7 +1211,7 @@ impl AgentSession {
             summary: summary.clone(),
         });
 
-        // Snapshot workspace file state before `edit`/`write` so `/rewind` can undo cleanly.
+        // Snapshot workspace file state before `edit`/`write`/`apply_patch` so `/rewind` can undo cleanly.
         if matches!(call.name.as_str(), "write" | "edit")
             && let Some(path_str) = call.input.get("path").and_then(Value::as_str)
         {
@@ -1085,6 +1222,23 @@ impl AgentSession {
                 &self.opts.workspace,
                 &[PathBuf::from(path_str)],
             );
+        } else if call.name == "apply_patch"
+            && let Some(patch_text) = call.input.get("patch").and_then(Value::as_str)
+        {
+            let targets: Vec<PathBuf> = perturn_tools::patch::extract_patch_paths(patch_text)
+                .unwrap_or_default()
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
+            if !targets.is_empty() {
+                let _ = self.checkpoints.record_before_edit(
+                    self.history.len(),
+                    &summary,
+                    self.history.len(),
+                    &self.opts.workspace,
+                    &targets,
+                );
+            }
         }
 
         let mut tool_span = self
@@ -1117,8 +1271,29 @@ impl AgentSession {
             self.tracer.flush_background();
         }
 
-        let images: Vec<ToolImageAttachment> = output
-            .content
+        let (redacted_content, redaction_hits) = if self.redactor.is_enabled() {
+            self.redactor.redact_tool_output(&output.content)
+        } else {
+            (output.content, Vec::new())
+        };
+        if !redaction_hits.is_empty() {
+            let mut rules: Vec<&str> = redaction_hits.iter().map(|h| h.rule.as_str()).collect();
+            rules.sort_unstable();
+            rules.dedup();
+            let _ = events_tx.send(AgentEvent::UiRequest {
+                request: UiRequest::Notify {
+                    level: NotifyLevel::Warning,
+                    message: format!(
+                        "Redacted {} secret(s) ({}) from `{}` output before sending to LLM",
+                        redaction_hits.len(),
+                        rules.join(", "),
+                        call.name
+                    ),
+                },
+            });
+        }
+
+        let images: Vec<ToolImageAttachment> = redacted_content
             .iter()
             .filter_map(|item| match item {
                 ToolResultContent::Image {
@@ -1146,7 +1321,7 @@ impl AgentSession {
 
         ContentBlock::ToolResult {
             tool_use_id: call.id,
-            content: output.content,
+            content: redacted_content,
             is_error: output.is_error,
         }
     }

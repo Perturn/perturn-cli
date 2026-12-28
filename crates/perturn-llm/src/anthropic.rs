@@ -7,7 +7,9 @@
 
 use std::collections::BTreeMap;
 
-use perturn_protocol::{ContentBlock, Message, Role, TokenUsage, ToolResultContent};
+use perturn_protocol::{
+    ContentBlock, Message, ReasoningEffort, Role, TokenUsage, ToolResultContent,
+};
 use serde_json::{Value, json};
 
 use crate::sse::SseEvent;
@@ -15,6 +17,7 @@ use crate::{LlmError, LlmRequest, StreamEvent};
 
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 8_192;
+const THINKING_OUTPUT_HEADROOM: u32 = 4_096;
 
 /// Builds the `/v1/messages` JSON request body with prompt caching breakpoints.
 pub fn build_request_body(req: &LlmRequest) -> Value {
@@ -25,12 +28,35 @@ pub fn build_request_body(req: &LlmRequest) -> Value {
         }
     }
 
+    let thinking_budget = match req.reasoning_effort {
+        None | Some(ReasoningEffort::Off) => None,
+        Some(ReasoningEffort::Low) => Some(2_048u32),
+        Some(ReasoningEffort::Medium) => Some(8_192u32),
+        Some(ReasoningEffort::High) => Some(16_384u32),
+        Some(ReasoningEffort::Max) => Some(32_768u32),
+    };
+
+    let mut max_tokens = req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+    if let Some(budget) = thinking_budget {
+        let min_max_tokens = budget.saturating_add(THINKING_OUTPUT_HEADROOM);
+        if max_tokens < min_max_tokens {
+            max_tokens = min_max_tokens;
+        }
+    }
+
     let mut body = json!({
         "model": req.model,
-        "max_tokens": req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+        "max_tokens": max_tokens,
         "messages": messages,
         "stream": true,
     });
+
+    if let Some(budget) = thinking_budget {
+        body["thinking"] = json!({
+            "type": "enabled",
+            "budget_tokens": budget,
+        });
+    }
 
     if !req.system_prompt.trim().is_empty() {
         body["system"] = json!([{
@@ -311,5 +337,58 @@ impl AnthropicStreamDecoder {
                 .unwrap_or_else(|| "end_turn".to_string()),
         });
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use perturn_protocol::WireProtocol;
+
+    fn sample_request(
+        max_tokens: Option<u32>,
+        reasoning_effort: Option<ReasoningEffort>,
+    ) -> LlmRequest {
+        LlmRequest {
+            provider: "anthropic".to_string(),
+            wire: WireProtocol::AnthropicMessages,
+            model: "claude-sonnet-4".to_string(),
+            system_prompt: "sys".to_string(),
+            messages: vec![Message::user_text("hi")],
+            tools: vec![],
+            max_tokens,
+            reasoning_effort,
+            extra_headers: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_none_and_off_omit_thinking() {
+        for effort in [None, Some(ReasoningEffort::Off)] {
+            let body = build_request_body(&sample_request(Some(1_024), effort));
+            assert!(body.get("thinking").is_none());
+            assert_eq!(body["max_tokens"], 1_024);
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_maps_thinking_budgets_and_raises_max_tokens() {
+        let cases = [
+            (ReasoningEffort::Low, 2_048u32, 6_144u32),
+            (ReasoningEffort::Medium, 8_192u32, 12_288u32),
+            (ReasoningEffort::High, 16_384u32, 20_480u32),
+            (ReasoningEffort::Max, 32_768u32, 36_864u32),
+        ];
+        for (effort, expected_budget, expected_min_max) in cases {
+            let body = build_request_body(&sample_request(Some(1_024), Some(effort)));
+            assert_eq!(body["thinking"]["type"], "enabled");
+            assert_eq!(body["thinking"]["budget_tokens"], expected_budget);
+            assert_eq!(body["max_tokens"], expected_min_max);
+        }
+
+        // Preserves caller's higher max_tokens when already above budget + headroom.
+        let body = build_request_body(&sample_request(Some(64_000), Some(ReasoningEffort::Max)));
+        assert_eq!(body["thinking"]["budget_tokens"], 32_768);
+        assert_eq!(body["max_tokens"], 64_000);
     }
 }

@@ -7,6 +7,7 @@ pub mod builtin;
 pub mod context;
 pub mod images;
 pub mod lsp;
+pub mod patch;
 pub mod sandbox;
 pub mod truncate;
 pub mod web;
@@ -30,7 +31,8 @@ pub use builtin::{
 };
 pub use context::{TodoItem, ToolContext, UiPromptHandler, compute_file_diff};
 pub use images::{LoadedImage, MAX_IMAGE_LONG_EDGE, is_svg_path, load_image_or_svg};
-pub use lsp::LspTool;
+pub use lsp::{LspManager, LspTool, collect_post_edit_diagnostics};
+pub use patch::ApplyPatchTool;
 pub use sandbox::{SandboxMode, build_sandboxed_command};
 pub use truncate::{DEFAULT_MAX_OUTPUT_BYTES, bound_output};
 pub use web::{WebFetchTool, WebPolicy, WebSearchTool};
@@ -115,6 +117,7 @@ impl ToolRegistry {
         reg.register(Arc::new(ReadTool));
         reg.register(Arc::new(WriteTool));
         reg.register(Arc::new(EditTool));
+        reg.register(Arc::new(ApplyPatchTool));
         reg.register(Arc::new(GrepTool));
         reg.register(Arc::new(GlobTool));
         reg.register(Arc::new(BashTool));
@@ -201,7 +204,9 @@ impl ToolRegistry {
         match mode {
             TurnMode::Agent => true,
             TurnMode::Ask | TurnMode::Plan => spec.read_only,
-            TurnMode::Edit { .. } => spec.read_only || matches!(name, "edit" | "write"),
+            TurnMode::Edit { .. } => {
+                spec.read_only || matches!(name, "edit" | "write" | "apply_patch")
+            }
         }
     }
 
@@ -240,6 +245,16 @@ impl ToolRegistry {
 
 /// Concise single-line human summary for a tool call's arguments.
 pub fn summarize_tool_call(name: &str, input: &Value) -> String {
+    if name == "apply_patch"
+        && let Some(raw_patch) = input.get("patch").and_then(Value::as_str)
+        && let Ok(paths) = patch::extract_patch_paths(raw_patch)
+    {
+        return match paths.as_slice() {
+            [] => name.to_string(),
+            [single] => format!("{name}({single})"),
+            many => format!("{name}({} files)", many.len()),
+        };
+    }
     if let Some(obj) = input.as_object() {
         for key in ["path", "command", "pattern", "question", "action"] {
             if let Some(val) = obj.get(key).and_then(Value::as_str)
@@ -352,6 +367,45 @@ mod tests {
             .await
             .expect_err("bash blocked in edit mode");
         assert!(matches!(bash_blocked, ToolError::DisallowedInMode { .. }));
+
+        // apply_patch is blocked in Ask/Plan and enforces allowed_files across all patched paths in Edit mode.
+        let patch_a =
+            "*** Begin Patch\n*** Update File: a.txt\n@@\n-updated\n+patched\n*** End Patch";
+        let patch_ask_err = reg
+            .execute("apply_patch", json!({"patch": patch_a}), &ask_ctx)
+            .await
+            .expect_err("ask must refuse apply_patch");
+        assert!(matches!(patch_ask_err, ToolError::DisallowedInMode { .. }));
+
+        let plan_ctx = ToolContext::new(dir.path().to_path_buf(), TurnMode::Plan);
+        let patch_plan_err = reg
+            .execute("apply_patch", json!({"patch": patch_a}), &plan_ctx)
+            .await
+            .expect_err("plan must refuse apply_patch");
+        assert!(matches!(patch_plan_err, ToolError::DisallowedInMode { .. }));
+
+        // Allowed single-file patch in Edit mode succeeds (a.txt was written -> recorded as read).
+        let patch_ok = reg
+            .execute("apply_patch", json!({"patch": patch_a}), &edit_ctx)
+            .await
+            .expect("allowed file apply_patch");
+        assert!(!patch_ok.is_error);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).expect("read a"),
+            "patched\n"
+        );
+
+        // Multi-file patch touching unlisted b.txt must be rejected atomically with zero writes.
+        let patch_ab = "*** Begin Patch\n*** Update File: a.txt\n@@\n-patched\n+nope\n*** Update File: b.txt\n@@\n-two\n+TWO\n*** End Patch";
+        let patch_blocked = reg
+            .execute("apply_patch", json!({"patch": patch_ab}), &edit_ctx)
+            .await
+            .expect_err("unlisted file in apply_patch blocked");
+        assert!(matches!(patch_blocked, ToolError::PathNotAllowed { .. }));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).expect("read a unchanged"),
+            "patched\n"
+        );
     }
 
     #[tokio::test]

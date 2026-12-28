@@ -24,6 +24,8 @@ use crate::{Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
 
 const MAX_LSP_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const LSP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const POST_EDIT_DIAG_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_POST_EDIT_DIAGNOSTICS: usize = 15;
 
 /// Resolved language server launch specification for a source file extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,17 +262,34 @@ impl LspSession {
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let deadline = tokio::time::Instant::now() + LSP_REQUEST_TIMEOUT;
+        self.request_until(method, params, deadline).await
+    }
+
+    async fn request_until(
+        &mut self,
+        method: &str,
+        params: Value,
+        deadline: tokio::time::Instant,
+    ) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
-        self.send_frame(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params
-        }))
-        .await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("LSP request '{method}' timed out"));
+        }
+        tokio::time::timeout(
+            remaining,
+            self.send_frame(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params
+            })),
+        )
+        .await
+        .map_err(|_| format!("LSP request '{method}' timed out"))??;
 
-        let deadline = tokio::time::Instant::now() + LSP_REQUEST_TIMEOUT;
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -304,6 +323,7 @@ impl LspSession {
         if let Some(version) = self.doc_versions.get_mut(uri) {
             *version += 1;
             let next_ver = *version;
+            self.diagnostics.remove(uri);
             self.notify(
                 "textDocument/didChange",
                 json!({
@@ -330,11 +350,24 @@ impl LspSession {
     }
 
     async fn collect_diagnostics(&mut self, uri: &str) -> Vec<Value> {
+        let deadline = tokio::time::Instant::now() + LSP_REQUEST_TIMEOUT;
+        self.collect_diagnostics_until(uri, deadline).await
+    }
+
+    async fn collect_diagnostics_until(
+        &mut self,
+        uri: &str,
+        deadline: tokio::time::Instant,
+    ) -> Vec<Value> {
+        if tokio::time::Instant::now() >= deadline {
+            return Vec::new();
+        }
         // Prefer pull diagnostics (LSP 3.17) when the server supports it.
         if let Ok(result) = self
-            .request(
+            .request_until(
                 "textDocument/diagnostic",
                 json!({ "textDocument": { "uri": uri } }),
+                deadline,
             )
             .await
             && let Some(items) = result.get("items").and_then(Value::as_array)
@@ -346,9 +379,13 @@ impl LspSession {
         if let Some(existing) = self.diagnostics.get(uri) {
             return existing.clone();
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
-        while tokio::time::Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let publish_deadline =
+            (tokio::time::Instant::now() + Duration::from_millis(1200)).min(deadline);
+        while tokio::time::Instant::now() < publish_deadline {
+            let remaining = publish_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
             match tokio::time::timeout(remaining, decode_lsp_frame(&mut self.stdout)).await {
                 Ok(Ok(frame)) => {
                     self.capture_notification(&frame);
@@ -373,15 +410,25 @@ impl LspSession {
     }
 }
 
-/// Native `lsp` tool (`read_only: true`) with lazy cached language server sessions.
-#[derive(Default)]
-pub struct LspTool {
+/// Shared lazy cache of running Language Server sessions keyed by workspace and server binary.
+#[derive(Clone, Default)]
+pub struct LspManager {
     sessions: Arc<Mutex<HashMap<String, Arc<Mutex<LspSession>>>>>,
 }
 
-impl LspTool {
+impl LspManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn cache_key(spec: LanguageServerSpec, workspace_root: &Path) -> String {
+        format!("{}::{}", workspace_root.display(), spec.server_key)
+    }
+
+    /// Returns `true` if a language server session for `(workspace_root, spec)` is already warm.
+    pub async fn has_warm_session(&self, spec: LanguageServerSpec, workspace_root: &Path) -> bool {
+        let key = Self::cache_key(spec, workspace_root);
+        self.sessions.lock().await.contains_key(&key)
     }
 
     async fn get_or_start_session(
@@ -389,7 +436,7 @@ impl LspTool {
         spec: LanguageServerSpec,
         workspace_root: &Path,
     ) -> Result<Arc<Mutex<LspSession>>, String> {
-        let cache_key = format!("{}::{}", workspace_root.display(), spec.server_key);
+        let cache_key = Self::cache_key(spec, workspace_root);
         {
             let guard = self.sessions.lock().await;
             if let Some(existing) = guard.get(&cache_key) {
@@ -400,6 +447,220 @@ impl LspTool {
         let mut guard = self.sessions.lock().await;
         guard.insert(cache_key, Arc::clone(&started));
         Ok(started)
+    }
+
+    async fn evict_session(&self, spec: LanguageServerSpec, workspace_root: &Path) {
+        let cache_key = Self::cache_key(spec, workspace_root);
+        self.sessions.lock().await.remove(&cache_key);
+    }
+
+    /// Lightweight non-blocking post-edit diagnostics helper.
+    ///
+    /// Queries LSP only for files whose language server is already warm or installed on `PATH`,
+    /// enforcing a tight 2-second per-file timeout so file edits never stall.
+    pub async fn collect_post_edit_diagnostics(
+        &self,
+        workspace: &Path,
+        paths: &[PathBuf],
+    ) -> Option<String> {
+        collect_post_edit_diagnostics(self, workspace, paths).await
+    }
+}
+
+/// Lightweight non-blocking helper that collects post-edit LSP diagnostics for modified files.
+///
+/// Never spawns missing binaries and never surfaces errors when no language server is available.
+/// Returns `None` when no LSP server applies or when zero diagnostics are reported.
+pub async fn collect_post_edit_diagnostics(
+    lsp: &LspManager,
+    workspace: &Path,
+    paths: &[PathBuf],
+) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+
+    let mut seen = Vec::with_capacity(paths.len());
+    let mut collected: Vec<(String, Value)> = Vec::new();
+
+    for path in paths {
+        if seen.iter().any(|p: &PathBuf| p == path) || !path.is_file() {
+            continue;
+        }
+        seen.push(path.clone());
+
+        let Some(spec) = detect_language_server(path) else {
+            continue;
+        };
+        if !lsp.has_warm_session(spec, workspace).await && !is_program_on_path(spec.program) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(path) else {
+            continue;
+        };
+
+        let uri = path_to_file_uri(path);
+        let rel = path
+            .strip_prefix(workspace)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        let deadline = tokio::time::Instant::now() + POST_EDIT_DIAG_TIMEOUT;
+        let Ok(Ok(session_arc)) =
+            tokio::time::timeout_at(deadline, lsp.get_or_start_session(spec, workspace)).await
+        else {
+            continue;
+        };
+
+        let Ok(mut session) = tokio::time::timeout_at(deadline, session_arc.lock()).await else {
+            continue;
+        };
+
+        let synced = matches!(
+            tokio::time::timeout_at(
+                deadline,
+                session.sync_document(&uri, spec.language_id, &text),
+            )
+            .await,
+            Ok(Ok(()))
+        );
+        if !synced {
+            drop(session);
+            lsp.evict_session(spec, workspace).await;
+            continue;
+        }
+
+        let items = session.collect_diagnostics_until(&uri, deadline).await;
+        drop(session);
+        for item in items {
+            collected.push((rel.clone(), item));
+        }
+    }
+
+    format_post_edit_diagnostics(&collected, MAX_POST_EDIT_DIAGNOSTICS)
+}
+
+/// Formats up to `max_items` post-edit diagnostics as `- rel/path.rs:42:5 [error] ...`.
+///
+/// Returns `None` when `entries` is empty.
+pub fn format_post_edit_diagnostics(
+    entries: &[(String, Value)],
+    max_items: usize,
+) -> Option<String> {
+    if entries.is_empty() || max_items == 0 {
+        return None;
+    }
+    let mut out = String::new();
+    for (rel, diag) in entries.iter().take(max_items) {
+        let sev = diagnostic_severity_label(diag);
+        let start = diag.get("range").and_then(|r| r.get("start"));
+        let line = start
+            .and_then(|s| s.get("line"))
+            .and_then(Value::as_u64)
+            .map_or(1, |l| l + 1);
+        let col = start
+            .and_then(|s| s.get("character"))
+            .and_then(Value::as_u64)
+            .map_or(1, |c| c + 1);
+        let normalized_msg = diag
+            .get("message")
+            .and_then(Value::as_str)
+            .map(|raw| raw.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "(no message)".to_string());
+        let _ = writeln!(out, "- {rel}:{line}:{col} [{sev}] {normalized_msg}");
+    }
+    if entries.len() > max_items {
+        let remaining = entries.len() - max_items;
+        let _ = writeln!(
+            out,
+            "... and {remaining} more diagnostic{}",
+            if remaining == 1 { "" } else { "s" }
+        );
+    }
+    Some(out.trim_end().to_string())
+}
+
+fn diagnostic_severity_label(diag: &Value) -> &'static str {
+    match diag.get("severity").and_then(Value::as_u64) {
+        Some(1) => "error",
+        Some(2) => "warning",
+        Some(3) => "info",
+        Some(4) => "hint",
+        _ => "diagnostic",
+    }
+}
+
+fn is_program_on_path(program: &str) -> bool {
+    let candidate = Path::new(program);
+    if candidate.components().count() > 1 {
+        return is_executable_file(candidate);
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    #[cfg(windows)]
+    let exts: Vec<String> = if candidate.extension().is_some() {
+        vec![String::new()]
+    } else {
+        let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+        let mut list: Vec<String> = raw
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        list.insert(0, String::new());
+        list
+    };
+
+    for dir in std::env::split_paths(&path_var) {
+        #[cfg(windows)]
+        {
+            for ext in &exts {
+                let full = dir.join(format!("{program}{ext}"));
+                if is_executable_file(&full) {
+                    return true;
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let full = dir.join(program);
+            if is_executable_file(&full) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Native `lsp` tool (`read_only: true`) with lazy cached language server sessions.
+#[derive(Default)]
+pub struct LspTool;
+
+impl LspTool {
+    pub fn new() -> Self {
+        Self
     }
 }
 
@@ -451,7 +712,11 @@ impl Tool for LspTool {
             .map_err(|e| ToolError::Execution(format!("read {path_str}: {e}")))?;
         let uri = path_to_file_uri(&abs);
 
-        let session_arc = match self.get_or_start_session(spec, &ctx.workspace_root).await {
+        let session_arc = match ctx
+            .lsp
+            .get_or_start_session(spec, &ctx.workspace_root)
+            .await
+        {
             Ok(s) => s,
             Err(reason) => return Ok(ToolOutput::error(reason)),
         };
@@ -746,5 +1011,75 @@ mod tests {
         assert_eq!(go.program, "gopls");
 
         assert!(detect_language_server(Path::new("README.md")).is_none());
+    }
+
+    #[tokio::test]
+    async fn post_edit_diagnostics_returns_none_for_unknown_extension() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let txt_path = dir.path().join("notes.txt");
+        let unknown_path = dir.path().join("data.unknownext");
+        fs::write(&txt_path, "plain text\n").expect("write txt");
+        fs::write(&unknown_path, "raw data\n").expect("write unknown");
+
+        let manager = LspManager::new();
+        assert!(
+            collect_post_edit_diagnostics(&manager, dir.path(), &[])
+                .await
+                .is_none()
+        );
+        assert!(
+            collect_post_edit_diagnostics(&manager, dir.path(), &[txt_path, unknown_path])
+                .await
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn post_edit_diagnostics_formats_lines_and_caps_at_limit() {
+        assert!(format_post_edit_diagnostics(&[], 15).is_none());
+
+        let sample = vec![
+            (
+                "src/main.rs".to_string(),
+                json!({
+                    "severity": 1,
+                    "range": { "start": { "line": 41, "character": 4 } },
+                    "message": "mismatched types:\n  expected `i32`, found `&str`"
+                }),
+            ),
+            (
+                "src/lib.rs".to_string(),
+                json!({
+                    "severity": 2,
+                    "range": { "start": { "line": 9, "character": 0 } },
+                    "message": "unused variable `x`"
+                }),
+            ),
+        ];
+
+        let formatted = format_post_edit_diagnostics(&sample, 15).expect("formatted diagnostics");
+        assert_eq!(
+            formatted,
+            "- src/main.rs:42:5 [error] mismatched types: expected `i32`, found `&str`\n- src/lib.rs:10:1 [warning] unused variable `x`"
+        );
+
+        let many: Vec<(String, Value)> = (0..18)
+            .map(|i| {
+                (
+                    "src/big.rs".to_string(),
+                    json!({
+                        "severity": 1,
+                        "range": { "start": { "line": i, "character": 0 } },
+                        "message": format!("error #{i}")
+                    }),
+                )
+            })
+            .collect();
+        let capped = format_post_edit_diagnostics(&many, 15).expect("capped diagnostics");
+        let lines: Vec<&str> = capped.lines().collect();
+        assert_eq!(lines.len(), 16);
+        assert_eq!(lines[0], "- src/big.rs:1:1 [error] error #0");
+        assert_eq!(lines[14], "- src/big.rs:15:1 [error] error #14");
+        assert_eq!(lines[15], "... and 3 more diagnostics");
     }
 }

@@ -20,7 +20,7 @@ use perturn_llm::{AuthScheme, HttpLlmClient, LlmProvider, ProviderEndpoint, Prov
 use perturn_mcp::{McpManager, McpToolPolicy};
 use perturn_plugins::PluginManager;
 use perturn_protocol::{
-    AgentEvent, ApprovalDecision, TurnMode, UiRequest, UiResponse, WireProtocol,
+    AgentEvent, ApprovalDecision, ReasoningEffort, TurnMode, UiRequest, UiResponse, WireProtocol,
 };
 use perturn_session::SqliteSessionStore;
 use perturn_tools::{BackgroundTaskManager, ToolRegistry, UiPromptHandler};
@@ -38,6 +38,8 @@ pub struct LaunchParams {
     pub config: Config,
     pub provider_override: Option<String>,
     pub model_override: Option<String>,
+    pub effort_override: Option<ReasoningEffort>,
+    pub no_redact: bool,
     pub mode: RunMode,
     pub theme: CliTheme,
     pub turn_mode: TurnMode,
@@ -458,6 +460,13 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
     )?;
     for hook in plugin_hooks {
         session.hooks().register(hook);
+    }
+    session.set_fast_model(params.config.fast_model.clone());
+    session.set_reasoning_effort(params.effort_override);
+    if params.no_redact {
+        session.disable_local_dlp();
+    } else {
+        session.set_local_dlp(&params.config.dlp);
     }
     session.set_plugin_prompt_extra(plugin_prompt_extra);
     session.set_permission_rules(PermissionRulesConfig {

@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use perturn_protocol::{ContentBlock, Message, Role, TokenUsage, ToolResultContent};
+use perturn_protocol::{
+    ContentBlock, Message, ReasoningEffort, Role, TokenUsage, ToolResultContent,
+};
 use serde_json::{Value, json};
 
 use crate::sse::SseEvent;
@@ -28,6 +30,15 @@ pub fn build_request_body(req: &LlmRequest) -> Value {
     }
     if let Some(max) = req.max_tokens {
         body["max_output_tokens"] = json!(max);
+    }
+
+    if let Some(effort) = match req.reasoning_effort {
+        None | Some(ReasoningEffort::Off) => None,
+        Some(ReasoningEffort::Low) => Some("low"),
+        Some(ReasoningEffort::Medium) => Some("medium"),
+        Some(ReasoningEffort::High | ReasoningEffort::Max) => Some("high"),
+    } {
+        body["reasoning"] = json!({ "effort": effort });
     }
 
     if !req.tools.is_empty() {
@@ -306,5 +317,44 @@ impl OpenAiResponsesStreamDecoder {
                 .unwrap_or_else(|| "completed".to_string()),
         });
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use perturn_protocol::WireProtocol;
+
+    fn sample_request(reasoning_effort: Option<ReasoningEffort>) -> LlmRequest {
+        LlmRequest {
+            provider: "openai".to_string(),
+            wire: WireProtocol::OpenAiResponses,
+            model: "gpt-5".to_string(),
+            system_prompt: "sys".to_string(),
+            messages: vec![Message::user_text("hi")],
+            tools: vec![],
+            max_tokens: None,
+            reasoning_effort,
+            extra_headers: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_maps_to_responses_reasoning_object() {
+        for effort in [None, Some(ReasoningEffort::Off)] {
+            let body = build_request_body(&sample_request(effort));
+            assert!(body.get("reasoning").is_none());
+        }
+
+        let cases = [
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::Medium, "medium"),
+            (ReasoningEffort::High, "high"),
+            (ReasoningEffort::Max, "high"),
+        ];
+        for (effort, expected) in cases {
+            let body = build_request_body(&sample_request(Some(effort)));
+            assert_eq!(body["reasoning"], json!({ "effort": expected }));
+        }
     }
 }

@@ -4,9 +4,11 @@
 //! the SHA-256 digest using `ring::digest::SHA256` before touching the current executable.
 
 use std::cmp::Ordering;
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use ring::digest::{SHA256, digest};
 use serde_json::Value;
@@ -512,8 +514,348 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Result of replacing the `perturn` executable in place from a verified release archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct AppliedUpdate {
+    /// Path to the updated executable.
+    pub binary_path: PathBuf,
+    /// Optional backup path created during replacement (populated on Windows as `<exe>.old`).
+    pub backup_path: Option<PathBuf>,
+}
+
+/// Extracts a SHA-256-verified release archive and replaces the currently running executable
+/// (`std::env::current_exe()`) in place.
+#[allow(dead_code)]
+pub fn apply_update(archive_path: &Path) -> Result<AppliedUpdate, String> {
+    let current_exe = std::env::current_exe()
+        .map_err(|err| format!("failed to locate current executable: {err}"))?;
+    apply_verified_archive(archive_path, &current_exe)
+}
+
+/// Extracts `perturn` (or `perturn.exe` on Windows) from a verified `.tar.gz` or `.zip` archive
+/// into a private sibling temporary directory and safely replaces `current_exe`.
+#[allow(dead_code)]
+pub fn apply_verified_archive(
+    archive_path: &Path,
+    current_exe: &Path,
+) -> Result<AppliedUpdate, String> {
+    if !archive_path.is_file() {
+        return Err(format!(
+            "verified archive does not exist: {}",
+            archive_path.display()
+        ));
+    }
+
+    let extract_parent = archive_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(std::env::temp_dir, Path::to_path_buf);
+    let extract_dir = create_private_dir_in(&extract_parent, "perturn-extract")?;
+    let _guard = TempDirCleanup(extract_dir.clone());
+
+    extract_archive(archive_path, &extract_dir)?;
+
+    let binary_name = expected_binary_name();
+    let extracted_bin = locate_extracted_binary(&extract_dir, binary_name)?;
+
+    replace_binary_at(&extracted_bin, current_exe)
+}
+
+/// Safely replaces `target_exe` with `new_bin` using platform-appropriate swap semantics:
+///
+/// - **Unix**: copies `new_bin` to a sibling `.perturn-update-new.<pid>`, sets `0755`, and
+///   atomically renames it over `target_exe`.
+/// - **Windows**: stages `new_bin` alongside `target_exe`, renames an existing `target_exe` to
+///   `<exe>.old`, moves the staged binary into `target_exe`, and rolls back `<exe>.old` to
+///   `target_exe` if the move fails.
+#[allow(dead_code)]
+pub fn replace_binary_at(new_bin: &Path, target_exe: &Path) -> Result<AppliedUpdate, String> {
+    let meta = fs::symlink_metadata(new_bin).map_err(|err| {
+        format!(
+            "failed to inspect extracted binary {}: {err}",
+            new_bin.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "extracted binary path is not a regular file: {}",
+            new_bin.display()
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(format!("extracted binary is empty: {}", new_bin.display()));
+    }
+
+    let target_parent = target_exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "cannot determine parent directory for target executable: {}",
+                target_exe.display()
+            )
+        })?;
+    fs::create_dir_all(target_parent).map_err(|err| {
+        format!(
+            "failed to ensure target directory {}: {err}",
+            target_parent.display()
+        )
+    })?;
+
+    replace_binary_platform(new_bin, target_exe, target_parent)
+}
+
+#[cfg(unix)]
+fn replace_binary_platform(
+    new_bin: &Path,
+    target_exe: &Path,
+    target_parent: &Path,
+) -> Result<AppliedUpdate, String> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let staged_path = target_parent.join(format!(".perturn-update-new.{}", std::process::id()));
+    fs::copy(new_bin, &staged_path).map_err(|err| {
+        format!(
+            "failed to stage updated binary at {}: {err}",
+            staged_path.display()
+        )
+    })?;
+
+    if let Err(err) = fs::set_permissions(&staged_path, fs::Permissions::from_mode(0o755)) {
+        let _ = fs::remove_file(&staged_path);
+        return Err(format!(
+            "failed to mark updated binary executable at {}: {err}",
+            staged_path.display()
+        ));
+    }
+
+    if let Err(err) = fs::rename(&staged_path, target_exe) {
+        let _ = fs::remove_file(&staged_path);
+        return Err(format!(
+            "failed to atomically replace {}: {err}",
+            target_exe.display()
+        ));
+    }
+
+    Ok(AppliedUpdate {
+        binary_path: target_exe.to_path_buf(),
+        backup_path: None,
+    })
+}
+
+#[cfg(windows)]
+fn replace_binary_platform(
+    new_bin: &Path,
+    target_exe: &Path,
+    target_parent: &Path,
+) -> Result<AppliedUpdate, String> {
+    let staged_path = target_parent.join(format!(
+        ".perturn-update-new.{}.{}.exe",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    fs::copy(new_bin, &staged_path).map_err(|err| {
+        format!(
+            "failed to stage updated binary at {}: {err}",
+            staged_path.display()
+        )
+    })?;
+
+    let backup_path = if target_exe.exists() {
+        let backup = backup_path_for(target_exe);
+        if backup.exists() {
+            let _ = fs::remove_file(&backup);
+        }
+        if let Err(err) = fs::rename(target_exe, &backup) {
+            let _ = fs::remove_file(&staged_path);
+            return Err(format!(
+                "failed to back up current executable {} to {}: {err}",
+                target_exe.display(),
+                backup.display()
+            ));
+        }
+        Some(backup)
+    } else {
+        None
+    };
+
+    if let Err(err) = fs::rename(&staged_path, target_exe) {
+        let _ = fs::remove_file(&staged_path);
+        if let Some(ref backup) = backup_path {
+            let _ = fs::rename(backup, target_exe);
+        }
+        return Err(format!(
+            "failed to move updated binary into {}: {err}",
+            target_exe.display()
+        ));
+    }
+
+    Ok(AppliedUpdate {
+        binary_path: target_exe.to_path_buf(),
+        backup_path,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn replace_binary_platform(
+    _new_bin: &Path,
+    _target_exe: &Path,
+    _target_parent: &Path,
+) -> Result<AppliedUpdate, String> {
+    Err("in-place binary replacement is not supported on this platform".to_string())
+}
+
+#[allow(dead_code)]
+fn backup_path_for(target_exe: &Path) -> PathBuf {
+    let mut os = OsString::from(target_exe.as_os_str());
+    os.push(".old");
+    PathBuf::from(os)
+}
+
+const fn expected_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "perturn.exe"
+    } else {
+        "perturn"
+    }
+}
+
+fn extract_archive(archive_path: &Path, extract_dir: &Path) -> Result<(), String> {
+    let is_zip = archive_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+    let is_tgz = archive_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("tgz"));
+    let is_tar_gz = archive_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"))
+        && archive_path
+            .file_stem()
+            .and_then(|stem| Path::new(stem).extension())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("tar"));
+
+    if is_zip {
+        extract_zip(archive_path, extract_dir)
+    } else if is_tar_gz || is_tgz {
+        extract_tar_gz(archive_path, extract_dir)
+    } else {
+        Err(format!(
+            "unsupported release archive format: {}",
+            archive_path.display()
+        ))
+    }
+}
+
+fn extract_tar_gz(archive_path: &Path, extract_dir: &Path) -> Result<(), String> {
+    let output = Command::new("tar")
+        .arg("-xzf")
+        .arg(archive_path)
+        .arg("-C")
+        .arg(extract_dir)
+        .output()
+        .map_err(|err| format!("failed to invoke `tar` to extract update archive: {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "`tar -xzf` failed with status {}: {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn extract_zip(archive_path: &Path, extract_dir: &Path) -> Result<(), String> {
+    let output = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Expand-Archive -LiteralPath $env:PERTURN_ARCHIVE_PATH -DestinationPath $env:PERTURN_EXTRACT_DIR -Force",
+        ])
+        .env("PERTURN_ARCHIVE_PATH", archive_path)
+        .env("PERTURN_EXTRACT_DIR", extract_dir)
+        .output()
+        .map_err(|err| format!("failed to invoke PowerShell Expand-Archive: {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "PowerShell Expand-Archive failed with status {}: {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn extract_zip(archive_path: &Path, extract_dir: &Path) -> Result<(), String> {
+    let output = Command::new("unzip")
+        .arg("-q")
+        .arg("-o")
+        .arg(archive_path)
+        .arg("-d")
+        .arg(extract_dir)
+        .output()
+        .map_err(|err| format!("failed to invoke `unzip` to extract update archive: {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "`unzip` failed with status {}: {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+fn locate_extracted_binary(extract_dir: &Path, binary_name: &str) -> Result<PathBuf, String> {
+    let direct = extract_dir.join(binary_name);
+    if is_non_empty_regular_file(&direct) {
+        return Ok(direct);
+    }
+
+    if let Ok(entries) = fs::read_dir(extract_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let nested = path.join(binary_name);
+                if is_non_empty_regular_file(&nested) {
+                    return Ok(nested);
+                }
+            }
+        }
+    }
+
+    Err(format!(
+        "extracted archive did not contain a non-empty `{binary_name}` binary"
+    ))
+}
+
+fn is_non_empty_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
+struct TempDirCleanup(PathBuf);
+
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 fn create_private_temp_dir() -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!("perturn-update-{}", Uuid::new_v4()));
+    create_private_dir_in(&std::env::temp_dir(), "perturn-update")
+}
+
+fn create_private_dir_in(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
+    let dir = parent.join(format!(".{prefix}-{}", Uuid::new_v4()));
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -631,5 +973,205 @@ mod tests {
 
         assert!(verify_sha256(payload, "short-hex").is_err());
         assert!(verify_sha256(payload, &"z".repeat(64)).is_err());
+    }
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(label: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("perturn-test-{label}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path).expect("create test tempdir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn replace_binary_at_swaps_existing_executable_safely() {
+        let dir = TestTempDir::new("replace-existing");
+        let bin_name = expected_binary_name();
+        let target_exe = dir.path().join("bin").join(bin_name);
+        fs::create_dir_all(target_exe.parent().expect("parent")).expect("mkdir bin");
+        fs::write(&target_exe, b"old-perturn-binary-v0.1.0").expect("write old binary");
+
+        let staged_new = dir.path().join("extracted").join(bin_name);
+        fs::create_dir_all(staged_new.parent().expect("parent")).expect("mkdir extracted");
+        fs::write(&staged_new, b"new-perturn-binary-v0.2.0").expect("write new binary");
+
+        let applied = replace_binary_at(&staged_new, &target_exe).expect("replace binary");
+        assert_eq!(applied.binary_path, target_exe);
+        assert_eq!(
+            fs::read(&target_exe).expect("read updated binary"),
+            b"new-perturn-binary-v0.2.0"
+        );
+
+        #[cfg(windows)]
+        {
+            let expected_backup = backup_path_for(&target_exe);
+            assert_eq!(
+                applied.backup_path.as_deref(),
+                Some(expected_backup.as_path())
+            );
+            assert_eq!(
+                fs::read(&expected_backup).expect("read backup binary"),
+                b"old-perturn-binary-v0.1.0"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert!(applied.backup_path.is_none());
+            let mode = fs::metadata(&target_exe)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+    }
+
+    #[test]
+    fn replace_binary_at_installs_fresh_when_target_absent() {
+        let dir = TestTempDir::new("replace-fresh");
+        let bin_name = expected_binary_name();
+        let target_exe = dir.path().join("fresh-bin").join(bin_name);
+        let staged_new = dir.path().join(bin_name);
+        fs::write(&staged_new, b"fresh-perturn-binary").expect("write new binary");
+
+        let applied = replace_binary_at(&staged_new, &target_exe).expect("install fresh binary");
+        assert_eq!(applied.binary_path, target_exe);
+        assert!(applied.backup_path.is_none());
+        assert_eq!(
+            fs::read(&target_exe).expect("read installed binary"),
+            b"fresh-perturn-binary"
+        );
+    }
+
+    #[test]
+    fn replace_binary_at_rejects_empty_or_missing_source() {
+        let dir = TestTempDir::new("replace-invalid");
+        let bin_name = expected_binary_name();
+        let target_exe = dir.path().join(bin_name);
+        fs::write(&target_exe, b"original-binary").expect("write original");
+
+        let empty_src = dir.path().join("empty.bin");
+        fs::write(&empty_src, b"").expect("write empty");
+        let err = replace_binary_at(&empty_src, &target_exe).expect_err("empty must fail");
+        assert!(err.contains("empty"));
+        assert_eq!(
+            fs::read(&target_exe).expect("original intact"),
+            b"original-binary"
+        );
+
+        let missing_src = dir.path().join("does-not-exist.bin");
+        assert!(replace_binary_at(&missing_src, &target_exe).is_err());
+        assert_eq!(
+            fs::read(&target_exe).expect("original still intact"),
+            b"original-binary"
+        );
+    }
+
+    #[test]
+    fn apply_verified_archive_extracts_and_replaces_binary() {
+        let dir = TestTempDir::new("apply-archive");
+        let bin_name = expected_binary_name();
+        let payload_dir = dir.path().join("payload");
+        fs::create_dir_all(&payload_dir).expect("mkdir payload");
+        fs::write(payload_dir.join(bin_name), b"archived-perturn-v0.2.0").expect("write payload");
+
+        let target_exe = dir.path().join("install").join(bin_name);
+        fs::create_dir_all(target_exe.parent().expect("parent")).expect("mkdir install");
+        fs::write(&target_exe, b"previous-perturn-v0.1.0").expect("write target");
+
+        let archive_path = create_test_archive(&payload_dir, dir.path());
+
+        let applied =
+            apply_verified_archive(&archive_path, &target_exe).expect("apply verified archive");
+        assert_eq!(applied.binary_path, target_exe);
+        assert_eq!(
+            fs::read(&target_exe).expect("read replaced exe"),
+            b"archived-perturn-v0.2.0"
+        );
+
+        // Verify temporary sibling extraction directory was cleaned up.
+        let leftover_extract_dirs: Vec<_> = fs::read_dir(dir.path())
+            .expect("read_dir")
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".perturn-extract-")
+            })
+            .collect();
+        assert!(
+            leftover_extract_dirs.is_empty(),
+            "temporary extraction directory was not cleaned up"
+        );
+    }
+
+    #[test]
+    fn apply_verified_archive_rejects_archive_missing_binary() {
+        let dir = TestTempDir::new("apply-missing-bin");
+        let payload_dir = dir.path().join("payload");
+        fs::create_dir_all(&payload_dir).expect("mkdir payload");
+        fs::write(payload_dir.join("README.md"), b"not a binary").expect("write readme");
+
+        let bin_name = expected_binary_name();
+        let target_exe = dir.path().join("install").join(bin_name);
+        fs::create_dir_all(target_exe.parent().expect("parent")).expect("mkdir install");
+        fs::write(&target_exe, b"keep-existing-binary").expect("write target");
+
+        let archive_path = create_test_archive(&payload_dir, dir.path());
+
+        let err = apply_verified_archive(&archive_path, &target_exe)
+            .expect_err("archive without binary must fail");
+        assert!(err.contains(bin_name));
+        assert_eq!(
+            fs::read(&target_exe).expect("target must remain untouched"),
+            b"keep-existing-binary"
+        );
+    }
+
+    #[cfg(windows)]
+    fn create_test_archive(payload_dir: &Path, out_dir: &Path) -> PathBuf {
+        let archive_path = out_dir.join("perturn-x86_64-pc-windows-msvc.zip");
+        let status = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Compress-Archive -Path (Join-Path $env:PERTURN_TEST_SRC '*') -DestinationPath $env:PERTURN_TEST_DST -Force",
+            ])
+            .env("PERTURN_TEST_SRC", payload_dir)
+            .env("PERTURN_TEST_DST", &archive_path)
+            .status()
+            .expect("invoke Compress-Archive");
+        assert!(status.success(), "Compress-Archive failed");
+        archive_path
+    }
+
+    #[cfg(not(windows))]
+    fn create_test_archive(payload_dir: &Path, out_dir: &Path) -> PathBuf {
+        let archive_path = out_dir.join("perturn-x86_64-unknown-linux-gnu.tar.gz");
+        let status = Command::new("tar")
+            .arg("-czf")
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(payload_dir)
+            .arg(".")
+            .status()
+            .expect("invoke tar");
+        assert!(status.success(), "tar -czf failed");
+        archive_path
     }
 }

@@ -22,6 +22,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 pub use client::{AuthScheme, HttpLlmClient, ProviderEndpoint};
+pub use perturn_protocol::ReasoningEffort;
 
 /// Fail-closed provider allowlist policy (mirrors Perturn's `GET /me/harness` policy).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +62,8 @@ pub struct LlmRequest {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolDeclaration>,
     pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub extra_headers: BTreeMap<String, String>,
 }
 

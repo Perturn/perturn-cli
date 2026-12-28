@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -37,15 +37,15 @@ must_use_candidate = "allow"
 doc_markdown = "allow"
 
 [workspace.dependencies]
-perturn-protocol = { version = "0.1.0", path = "crates/perturn-protocol" }
-perturn-auth = { version = "0.1.0", path = "crates/perturn-auth" }
-perturn-llm = { version = "0.1.0", path = "crates/perturn-llm" }
-perturn-session = { version = "0.1.0", path = "crates/perturn-session" }
-perturn-tools = { version = "0.1.0", path = "crates/perturn-tools" }
-perturn-mcp = { version = "0.1.0", path = "crates/perturn-mcp" }
-perturn-core = { version = "0.1.0", path = "crates/perturn-core" }
-perturn-plugins = { version = "0.1.0", path = "crates/perturn-plugins" }
-perturn-tui = { version = "0.1.0", path = "crates/perturn-tui" }
+perturn-protocol = { version = "0.2.0", path = "crates/perturn-protocol" }
+perturn-auth = { version = "0.2.0", path = "crates/perturn-auth" }
+perturn-llm = { version = "0.2.0", path = "crates/perturn-llm" }
+perturn-session = { version = "0.2.0", path = "crates/perturn-session" }
+perturn-tools = { version = "0.2.0", path = "crates/perturn-tools" }
+perturn-mcp = { version = "0.2.0", path = "crates/perturn-mcp" }
+perturn-core = { version = "0.2.0", path = "crates/perturn-core" }
+perturn-plugins = { version = "0.2.0", path = "crates/perturn-plugins" }
+perturn-tui = { version = "0.2.0", path = "crates/perturn-tui" }
 
 anyhow = "1"
 async-trait = "0.1"

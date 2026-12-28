@@ -65,6 +65,31 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "Show Perturn router model decisions, tiers, and estimated savings",
     },
     SlashCommand {
+        name: "/init",
+        usage: "/init",
+        description: "Inspect the repository and generate a tailored AGENTS.md",
+    },
+    SlashCommand {
+        name: "/review",
+        usage: "/review [base-ref]",
+        description: "Review uncommitted changes (or diff against base-ref)",
+    },
+    SlashCommand {
+        name: "/effort",
+        usage: "/effort [off|low|medium|high|max]",
+        description: "Set or cycle reasoning effort / thinking budget (Shift+Tab)",
+    },
+    SlashCommand {
+        name: "/fork",
+        usage: "/fork [title]",
+        description: "Branch the current SQLite session into a new fork",
+    },
+    SlashCommand {
+        name: "/export",
+        usage: "/export [path.md]",
+        description: "Export the current session transcript to Markdown",
+    },
+    SlashCommand {
         name: "/new",
         usage: "/new",
         description: "Start a fresh persisted session",

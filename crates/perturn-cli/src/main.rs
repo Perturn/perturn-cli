@@ -1,3 +1,4 @@
+mod completions;
 mod runner;
 mod updater;
 
@@ -23,7 +24,7 @@ use perturn_mcp::{
     resolve_auth_headers, sanitize_mcp_tool, scan_plaintext_header_warnings,
 };
 use perturn_plugins::{PluginManager, PluginTemplate, parse_remote_plugin_source};
-use perturn_protocol::{PROTOCOL_VERSION, TurnMode};
+use perturn_protocol::{PROTOCOL_VERSION, ReasoningEffort, TurnMode};
 use perturn_session::SqliteSessionStore;
 use perturn_session::legacy::import_legacy_pi_dir;
 use perturn_tools::ToolRegistry;
@@ -31,6 +32,7 @@ use serde_json::json;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
+use crate::completions::{CompletionShell, generate_completion_script};
 use crate::runner::{LaunchParams, run_agent, run_models_command};
 
 #[derive(Debug, Parser)]
@@ -56,6 +58,14 @@ struct Cli {
     /// Turn mode (agent = full, ask = read-only, plan = read-only planning).
     #[arg(long = "turn-mode", value_enum, default_value_t = CliTurnMode::Agent)]
     turn_mode: CliTurnMode,
+
+    /// Reasoning effort / thinking budget (off, low, medium, high, max).
+    #[arg(long, env = "PERTURN_EFFORT")]
+    effort: Option<String>,
+
+    /// Disable local outbound secret redaction on tool outputs before LLM egress.
+    #[arg(long = "no-redact")]
+    no_redact: bool,
 
     /// Auto-approve all tool calls without prompting (use with caution / in sandboxes).
     #[arg(short = 'y', long = "yes")]
@@ -195,11 +205,14 @@ enum Commands {
         #[arg(long)]
         status: bool,
     },
-    /// Check for or download a SHA-256-verified release update from GitHub Releases.
+    /// Check for, download, or apply a SHA-256-verified release update from GitHub Releases.
     Update {
         /// Check for updates without downloading.
         #[arg(long)]
         check: bool,
+        /// Extract and atomically replace the current `perturn` executable in place.
+        #[arg(long)]
+        apply: bool,
         /// Override GitHub repository slug (`owner/repo`).
         #[arg(long)]
         repo: Option<String>,
@@ -227,6 +240,12 @@ enum Commands {
         /// Emit machine-readable JSON (`provider`, `active`, `total`, `models`).
         #[arg(long)]
         json: bool,
+    },
+    /// Print shell completion scripts for bash, zsh, fish, or powershell.
+    Completions {
+        /// Target shell (`bash`, `zsh`, `fish`, or `powershell`).
+        #[arg(value_enum)]
+        shell: CompletionShell,
     },
 }
 
@@ -387,6 +406,7 @@ enum ConfigAction {
 }
 
 #[tokio::main]
+#[allow(clippy::too_many_lines)]
 async fn main() -> Result<()> {
     init_tracing();
 
@@ -428,7 +448,9 @@ async fn main() -> Result<()> {
         Some(Commands::Mcp { action }) => run_mcp_command(&paths, &cwd, action).await,
         Some(Commands::Plugin { action }) => run_plugin_command(&paths, &cwd, action),
         Some(Commands::Trust { revoke, status }) => run_trust_command(&paths, &cwd, revoke, status),
-        Some(Commands::Update { check, repo }) => run_update_command(check, repo.as_deref()).await,
+        Some(Commands::Update { check, apply, repo }) => {
+            run_update_command(check, apply, repo.as_deref()).await
+        }
         Some(Commands::Eval { spec, transcript }) => run_eval_command(&spec, &transcript),
         Some(Commands::Config { action }) => run_config_command(&paths, &project_cfg, action),
         Some(Commands::Doctor) => run_doctor(&paths, &cwd, &project_cfg),
@@ -444,6 +466,10 @@ async fn main() -> Result<()> {
             )
             .await
         }
+        Some(Commands::Completions { shell }) => {
+            print!("{}", generate_completion_script(shell));
+            Ok(())
+        }
         None => {
             let config = Config::load(&paths.config_file(), Some(&project_cfg))?;
             let turn_mode = match cli.turn_mode {
@@ -451,6 +477,19 @@ async fn main() -> Result<()> {
                 CliTurnMode::Ask => TurnMode::Ask,
                 CliTurnMode::Plan => TurnMode::Plan,
             };
+            let effort_override =
+                match cli.effort.as_deref() {
+                    Some(raw) => Some(
+                        raw.parse::<ReasoningEffort>()
+                            .map_err(|e| anyhow::anyhow!(e))?,
+                    ),
+                    None => match config.default_effort.as_deref() {
+                        Some(raw) => Some(raw.parse::<ReasoningEffort>().map_err(|e| {
+                            anyhow::anyhow!("invalid default_effort in config: {e}")
+                        })?),
+                        None => None,
+                    },
+                };
             // Support piping stdin into `-p` (e.g. `git diff | perturn -p "review this diff"`).
             let effective_prompt = merge_piped_stdin(cli.prompt, cli.mode)?;
             run_agent(LaunchParams {
@@ -459,6 +498,8 @@ async fn main() -> Result<()> {
                 config,
                 provider_override: cli.provider,
                 model_override: cli.model,
+                effort_override,
+                no_redact: cli.no_redact,
                 mode: cli.mode,
                 theme: cli.theme,
                 turn_mode,
@@ -1187,7 +1228,11 @@ fn run_trust_command(
     Ok(())
 }
 
-async fn run_update_command(check_only: bool, repo: Option<&str>) -> Result<()> {
+async fn run_update_command(
+    check_only: bool,
+    apply_in_place: bool,
+    repo: Option<&str>,
+) -> Result<()> {
     let http = build_http_client()?;
     let res = updater::check_for_update(&http, repo)
         .await
@@ -1201,7 +1246,9 @@ async fn run_update_command(check_only: bool, repo: Option<&str>) -> Result<()> 
         return Ok(());
     }
     if check_only {
-        println!("update available! Run `perturn update` to download & SHA-256 verify.");
+        println!(
+            "update available! Run `perturn update --apply` to download, verify, and install."
+        );
         return Ok(());
     }
     let verified = updater::download_and_verify(&http, &res)
@@ -1211,6 +1258,18 @@ async fn run_update_command(check_only: bool, repo: Option<&str>) -> Result<()> 
         "✓ downloaded and verified SHA-256 release archive at {}",
         verified.display()
     );
+    if apply_in_place {
+        let applied = updater::apply_update(&verified).map_err(|e| anyhow::anyhow!(e))?;
+        println!(
+            "✓ installed updated binary at {}",
+            applied.binary_path.display()
+        );
+        if let Some(backup) = applied.backup_path {
+            println!("  previous binary kept at {}", backup.display());
+        }
+    } else {
+        println!("  run `perturn update --apply` to replace the current binary automatically.");
+    }
     Ok(())
 }
 

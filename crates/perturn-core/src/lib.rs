@@ -10,8 +10,10 @@ pub mod headers;
 pub mod hooks;
 pub mod memory;
 pub mod permissions;
+pub mod redact;
 pub mod rpc;
 pub mod rules;
+pub mod skill_tool;
 pub mod subagent;
 pub mod telemetry;
 pub mod worktree;
@@ -44,8 +46,10 @@ pub use permissions::{
     PermissionRulesConfig, RuleVerdict, evaluate_tool_call, is_high_risk_path,
     is_high_risk_tool_call,
 };
+pub use redact::{RedactOutcome, RedactionHit, SecretRedactor};
 pub use rpc::{run_rpc_stdio, run_rpc_stream};
 pub use rules::{DiscoveredSkill, LoadedRule, PathScopedRule, RulesAndSkills};
+pub use skill_tool::LoadSkillTool;
 pub use subagent::{SubagentResult, SubagentRuntime, SubagentSpec, TaskTool, TasksTool};
 pub use telemetry::{
     EvalCase, EvalCaseResult, EvalReport, EvalSpec, EvalTranscript, OtlpTracer, SpanRecord,
