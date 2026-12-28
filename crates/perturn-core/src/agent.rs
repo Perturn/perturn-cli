@@ -78,6 +78,8 @@ pub struct AgentSession {
     plugin_prompt_extra: Option<String>,
     tracer: OtlpTracer,
     turn_system_note: Option<String>,
+    session_start_note: Option<String>,
+    session_started_notified: bool,
     reasoning_effort: Option<ReasoningEffort>,
     fast_model: Option<String>,
     redactor: SecretRedactor,
@@ -118,18 +120,22 @@ impl AgentSession {
 
         let rules = RulesAndSkills::discover(&opts.workspace, opts.home_dir.as_deref());
         tools.register(Arc::new(LoadSkillTool::new(Arc::new(rules.clone()))));
+        let hooks = HookRegistry::new();
         let subagents = if opts.enable_subagents {
-            let rt = Arc::new(SubagentRuntime::new(
-                session_id,
-                opts.workspace.clone(),
-                opts.home_dir.clone(),
-                opts.provider.clone(),
-                opts.wire,
-                opts.model.clone(),
-                Arc::clone(&llm),
-                Arc::clone(&tools),
-                Arc::clone(&store),
-            ));
+            let rt = Arc::new(
+                SubagentRuntime::new(
+                    session_id,
+                    opts.workspace.clone(),
+                    opts.home_dir.clone(),
+                    opts.provider.clone(),
+                    opts.wire,
+                    opts.model.clone(),
+                    Arc::clone(&llm),
+                    Arc::clone(&tools),
+                    Arc::clone(&store),
+                )
+                .with_hooks(hooks.clone()),
+            );
             tools.register(Arc::new(TaskTool::new(Arc::clone(&rt))));
             tools.register(Arc::new(TasksTool::new(Arc::clone(&rt))));
             Some(rt)
@@ -161,13 +167,15 @@ impl AgentSession {
             steer_queue: Arc::new(Mutex::new(Vec::new())),
             rules,
             subagents,
-            hooks: HookRegistry::new(),
+            hooks,
             checkpoints,
             memory,
             permission_rules: PermissionRulesConfig::default(),
             plugin_prompt_extra: None,
             tracer: OtlpTracer::from_env(),
             turn_system_note: None,
+            session_start_note: None,
+            session_started_notified: false,
             reasoning_effort: None,
             fast_model: None,
             redactor,
@@ -336,6 +344,21 @@ impl AgentSession {
         &self.store
     }
 
+    pub const fn sandbox_mode(&self) -> perturn_tools::SandboxMode {
+        self.base_tool_ctx.sandbox_mode
+    }
+
+    pub fn set_sandbox_mode(&mut self, mode: perturn_tools::SandboxMode) {
+        self.base_tool_ctx.sandbox_mode = mode;
+    }
+
+    /// Fires `on_stop` lifecycle hooks when a session shuts down cleanly.
+    pub async fn notify_stop(&self, reason: &str) {
+        self.hooks
+            .run_on_stop(&self.session_id.to_string(), reason)
+            .await;
+    }
+
     pub fn set_ui_handler(&mut self, handler: Option<Arc<dyn UiPromptHandler>>) {
         self.opts.ui_handler.clone_from(&handler);
         self.base_tool_ctx.ui_handler = handler;
@@ -461,6 +484,7 @@ impl AgentSession {
     /// Summarizes older conversation turns into a compact checkpoint using the active model.
     /// Returns `Ok(Some((messages_before, messages_after)))` when compaction ran, or `Ok(None)` if
     /// history is already short.
+    #[allow(clippy::too_many_lines)]
     pub async fn compact_history(
         &mut self,
         cancel: CancellationToken,
@@ -472,6 +496,15 @@ impl AgentSession {
         let before = self.history.len();
         let split_at = before - KEEP_RECENT;
         let older = &self.history[..split_at];
+
+        let used_tokens = estimate_messages_bytes(&self.history) / 4;
+        let pre_compact = self
+            .hooks
+            .run_pre_compact(&self.session_id.to_string(), before, used_tokens)
+            .await;
+        if pre_compact.block_reason.is_some() {
+            return Ok(None);
+        }
 
         let mut transcript = String::new();
         for msg in older {
@@ -519,11 +552,18 @@ impl AgentSession {
             .fast_model
             .clone()
             .unwrap_or_else(|| self.opts.model.clone());
+        let mut compact_sys = "Summarize the conversation history below into a concise, factual working memory for continuing the coding task. Preserve file paths, decisions, errors, and open TODOs.".to_string();
+        if let Some(extra) = pre_compact.custom_instructions
+            && !extra.trim().is_empty()
+        {
+            compact_sys.push_str("\n\nAdditional compaction instructions:\n");
+            compact_sys.push_str(extra.trim());
+        }
         let req = LlmRequest {
             provider: self.opts.provider.clone(),
             wire: self.opts.wire,
             model: compact_model,
-            system_prompt: "Summarize the conversation history below into a concise, factual working memory for continuing the coding task. Preserve file paths, decisions, errors, and open TODOs.".to_string(),
+            system_prompt: compact_sys,
             messages: vec![Message::user_text(transcript)],
             tools: Vec::new(),
             max_tokens: Some(1024),
@@ -553,8 +593,12 @@ impl AgentSession {
         let _ =
             self.store
                 .record_compaction(self.session_id, up_to_seq, &summary_text, bytes_saved);
+        let after = new_history.len();
         self.history = new_history;
-        Ok(Some((before, self.history.len())))
+        self.hooks
+            .run_post_compact(&self.session_id.to_string(), before, after, &summary_text)
+            .await;
+        Ok(Some((before, after)))
     }
 
     /// Runs one user turn to settlement, streaming [`AgentEvent`]s to `events_tx`.
@@ -595,6 +639,16 @@ impl AgentSession {
             state: AttentionState::Working,
         });
 
+        // Fire `session_start` hooks once per session before the first turn.
+        if !self.session_started_notified {
+            self.session_started_notified = true;
+            let ws_str = self.opts.workspace.to_string_lossy().into_owned();
+            self.session_start_note = self
+                .hooks
+                .run_session_start(&self.session_id.to_string(), &ws_str)
+                .await;
+        }
+
         // Run `before_turn` hooks before mutating history or invoking the LLM.
         let user_preview = user_blocks
             .iter()
@@ -625,7 +679,11 @@ impl AgentSession {
                 .await;
             return Ok(String::new());
         }
-        self.turn_system_note = pre_turn.system_note;
+        self.turn_system_note = match (&self.session_start_note, pre_turn.system_note) {
+            (Some(s), Some(t)) => Some(format!("{s}\n{t}")),
+            (Some(s), None) => Some(s.clone()),
+            (None, t) => t,
+        };
 
         // Auto-title fresh sessions from the first user text block.
         if self.history.is_empty() {

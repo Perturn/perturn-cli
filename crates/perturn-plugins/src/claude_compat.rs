@@ -2,7 +2,8 @@
 //!
 //! Detects and converts `.claude-plugin/plugin.json` (or root `plugin.json`), `commands/*.md`
 //! (with optional YAML frontmatter), `agents/*.md`, `skills/*/SKILL.md`, `rules/*.md`,
-//! `hooks/hooks.json` (`PreToolUse`/`PostToolUse`/`UserPromptSubmit`/`Stop`), and `.mcp.json`
+//! `hooks/hooks.json` (`SessionStart`/`PreToolUse`/`PostToolUse`/`UserPromptSubmit`/`PreCompact`/
+//! `PostCompact`/`Stop`/`SubagentStop`), and `.mcp.json`
 //! into a unified validated [`PluginManifest`] plus discovered markdown rules and skills.
 
 use std::collections::BTreeMap;
@@ -645,10 +646,15 @@ fn resolve_asset_dirs(
 
 fn map_claude_hook_event(name: &str) -> Option<HookEvent> {
     match name {
+        "SessionStart" | "session_start" => Some(HookEvent::SessionStart),
         "UserPromptSubmit" | "before_turn" => Some(HookEvent::BeforeTurn),
         "PreToolUse" | "before_tool_call" => Some(HookEvent::BeforeToolCall),
         "PostToolUse" | "after_tool_result" => Some(HookEvent::AfterToolResult),
-        "Stop" | "SubagentStop" | "after_turn" => Some(HookEvent::AfterTurn),
+        "after_turn" => Some(HookEvent::AfterTurn),
+        "PreCompact" | "pre_compact" => Some(HookEvent::PreCompact),
+        "PostCompact" | "post_compact" => Some(HookEvent::PostCompact),
+        "Stop" | "on_stop" | "stop" => Some(HookEvent::OnStop),
+        "SubagentStop" | "subagent_stop" => Some(HookEvent::SubagentStop),
         _ => None,
     }
 }
@@ -916,7 +922,48 @@ mod tests {
                 .manifest
                 .hooks
                 .iter()
-                .any(|h| h.event == HookEvent::AfterTurn)
+                .any(|h| h.event == HookEvent::OnStop)
         );
+    }
+
+    #[test]
+    fn maps_expanded_claude_code_hook_events() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join(".claude-plugin")).expect("mkdir");
+        fs::write(
+            root.join(".claude-plugin/plugin.json"),
+            r#"{"name":"lifecycle-compat","version":"1.0.0"}"#,
+        )
+        .expect("plugin.json");
+        fs::create_dir_all(root.join("hooks")).expect("mkdir hooks");
+        fs::write(
+            root.join("hooks/hooks.json"),
+            r#"{
+                "hooks": {
+                    "SessionStart": [{"command":"sh hooks/start.sh"}],
+                    "PreCompact": [{"command":"sh hooks/pre_compact.sh"}],
+                    "PostCompact": [{"command":"sh hooks/post_compact.sh"}],
+                    "Stop": [{"command":"sh hooks/stop.sh"}],
+                    "SubagentStop": [{"command":"sh hooks/subagent_stop.sh"}]
+                }
+            }"#,
+        )
+        .expect("hooks.json");
+
+        let loaded = load_claude_compat_plugin(root).expect("load expanded claude hooks");
+        assert_eq!(loaded.manifest.hooks.len(), 5);
+        for expected in [
+            HookEvent::SessionStart,
+            HookEvent::PreCompact,
+            HookEvent::PostCompact,
+            HookEvent::OnStop,
+            HookEvent::SubagentStop,
+        ] {
+            assert!(
+                loaded.manifest.hooks.iter().any(|h| h.event == expected),
+                "missing mapped hook event {expected:?}"
+            );
+        }
     }
 }

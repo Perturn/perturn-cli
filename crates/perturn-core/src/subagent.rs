@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::agent::{AgentSession, SessionOptions};
 use crate::headers::SubagentHeaderMeta;
+use crate::hooks::HookRegistry;
 
 /// Default maximum concurrent subagents in a `tasks` fan-out batch.
 pub const DEFAULT_MAX_CONCURRENT_SUBAGENTS: usize = 4;
@@ -43,6 +44,7 @@ pub struct SubagentRuntime {
     store: Arc<SqliteSessionStore>,
     max_concurrent: usize,
     events_tx: Mutex<Option<mpsc::UnboundedSender<AgentEvent>>>,
+    hooks: Option<HookRegistry>,
 }
 
 /// Parameters for launching or resuming one subagent task.
@@ -91,7 +93,14 @@ impl SubagentRuntime {
             store,
             max_concurrent: DEFAULT_MAX_CONCURRENT_SUBAGENTS,
             events_tx: Mutex::new(None),
+            hooks: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_hooks(mut self, hooks: HookRegistry) -> Self {
+        self.hooks = Some(hooks);
+        self
     }
 
     pub fn set_parent_session_id(&self, id: Uuid) {
@@ -291,7 +300,7 @@ impl SubagentRuntime {
         drop(child_tx);
         let _ = forwarder.await;
 
-        match outcome {
+        let result = match outcome {
             Ok(Ok(reply)) => {
                 let detail = if reply.is_empty() {
                     "completed".to_string()
@@ -347,7 +356,14 @@ impl SubagentRuntime {
                     is_error: true,
                 }
             }
+        };
+        if let Some(hooks) = &self.hooks {
+            let summary: String = result.reply.chars().take(240).collect();
+            hooks
+                .run_subagent_stop(&handle_str, &result.label, !result.is_error, &summary)
+                .await;
         }
+        result
     }
 
     fn build_child_tools(

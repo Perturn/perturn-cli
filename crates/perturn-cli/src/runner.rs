@@ -13,8 +13,9 @@ use perturn_auth::{
     fetch_harness_policy, resolve_valid_credential,
 };
 use perturn_core::{
-    AgentSession, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT, PermissionRulesConfig, SessionOptions,
-    ToolApprovalOverride, create_isolated_worktree, diff_worktree, discover_models, run_rpc_stdio,
+    AcpServer, AgentSession, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT, PermissionRulesConfig,
+    SessionOptions, ToolApprovalOverride, create_isolated_worktree, diff_worktree, discover_models,
+    run_rpc_stdio,
 };
 use perturn_llm::{AuthScheme, HttpLlmClient, LlmProvider, ProviderEndpoint, ProviderPolicy};
 use perturn_mcp::{McpManager, McpToolPolicy};
@@ -23,8 +24,10 @@ use perturn_protocol::{
     AgentEvent, ApprovalDecision, ReasoningEffort, TurnMode, UiRequest, UiResponse, WireProtocol,
 };
 use perturn_session::SqliteSessionStore;
-use perturn_tools::{BackgroundTaskManager, ToolRegistry, UiPromptHandler};
-use perturn_tui::{ThemeKind, TuiOptions, TuiUiBridge, run_tui};
+use perturn_tools::{BackgroundTaskManager, SandboxMode, ToolRegistry, UiPromptHandler};
+use perturn_tui::{
+    GraphicsPreference, ThemeKind, TuiOptions, TuiUiBridge, detect_graphics_protocol, run_tui,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -39,6 +42,7 @@ pub struct LaunchParams {
     pub provider_override: Option<String>,
     pub model_override: Option<String>,
     pub effort_override: Option<ReasoningEffort>,
+    pub sandbox_mode: SandboxMode,
     pub no_redact: bool,
     pub mode: RunMode,
     pub theme: CliTheme,
@@ -401,9 +405,11 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
     let store = Arc::new(SqliteSessionStore::open(&params.paths.sessions_db())?);
 
     let is_rpc = params.mode == RunMode::Rpc;
+    let is_acp = params.mode == RunMode::Acp;
     let headless = params.prompt.is_some() || matches!(params.mode, RunMode::Print | RunMode::Json);
     let use_tui = !headless
         && !is_rpc
+        && !is_acp
         && params.mode == RunMode::Tui
         && io::stdin().is_terminal()
         && io::stdout().is_terminal();
@@ -416,7 +422,7 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
     let (ui_handler, tui_ui_rx): (
         Option<Arc<dyn UiPromptHandler>>,
         Option<mpsc::UnboundedReceiver<perturn_tui::IncomingUiPrompt>>,
-    ) = if headless || is_rpc {
+    ) = if headless || is_rpc || is_acp {
         (None, None)
     } else if use_tui {
         let (bridge, rx) = TuiUiBridge::channel();
@@ -463,6 +469,7 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
     }
     session.set_fast_model(params.config.fast_model.clone());
     session.set_reasoning_effort(params.effort_override);
+    session.set_sandbox_mode(params.sandbox_mode);
     if params.no_redact {
         session.disable_local_dlp();
     } else {
@@ -484,21 +491,35 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
     }));
 
     let run_res = if let Some(prompt) = params.prompt {
-        run_one_shot(
+        let res = run_one_shot(
             &mut session,
             &prompt,
             params.turn_mode,
             params.mode,
             params.max_budget_usd,
         )
-        .await
+        .await;
+        session.notify_stop("print_exit").await;
+        res
     } else if is_rpc {
         run_rpc_stdio(session).await.map_err(Into::into)
+    } else if is_acp {
+        AcpServer::new(session)
+            .with_mode(params.turn_mode)
+            .run_stdio()
+            .await
+            .map_err(Into::into)
     } else if let Some(ui_rx) = tui_ui_rx {
         let theme = match params.theme {
             CliTheme::Dark => ThemeKind::Dark,
             CliTheme::Light => ThemeKind::Light,
         };
+        let graphics_protocol = params
+            .config
+            .terminal_graphics
+            .as_deref()
+            .and_then(|s| s.parse::<GraphicsPreference>().ok())
+            .map_or_else(detect_graphics_protocol, GraphicsPreference::resolve);
         run_tui(
             session,
             store,
@@ -509,13 +530,15 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
             params.turn_mode,
             TuiOptions {
                 theme,
+                graphics_protocol,
+                statusline_command: params.config.statusline_command.clone(),
                 ..TuiOptions::default()
             },
         )
         .await
         .map_err(Into::into)
     } else {
-        run_repl(
+        let res = run_repl(
             &mut session,
             &store,
             &resolved.provider,
@@ -523,7 +546,9 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
             params.turn_mode,
             params.mode == RunMode::Json,
         )
-        .await
+        .await;
+        session.notify_stop("repl_exit").await;
+        res
     };
 
     bg_tasks.kill_all();

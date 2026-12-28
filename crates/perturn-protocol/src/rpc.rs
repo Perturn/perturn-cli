@@ -295,10 +295,15 @@ pub struct RegisterCommandsParams {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HookPoint {
+    SessionStart,
     BeforeTurn,
     BeforeToolCall,
     AfterToolResult,
     AfterTurn,
+    PreCompact,
+    PostCompact,
+    OnStop,
+    SubagentStop,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -410,5 +415,27 @@ mod tests {
         assert!(note.id.is_none());
         assert_eq!(note.method, "turn.settled");
         assert_eq!(note.params["turn_id"], "t1");
+    }
+
+    #[test]
+    fn serializes_all_hook_points_as_snake_case() {
+        let cases = [
+            (HookPoint::SessionStart, "session_start"),
+            (HookPoint::BeforeTurn, "before_turn"),
+            (HookPoint::BeforeToolCall, "before_tool_call"),
+            (HookPoint::AfterToolResult, "after_tool_result"),
+            (HookPoint::AfterTurn, "after_turn"),
+            (HookPoint::PreCompact, "pre_compact"),
+            (HookPoint::PostCompact, "post_compact"),
+            (HookPoint::OnStop, "on_stop"),
+            (HookPoint::SubagentStop, "subagent_stop"),
+        ];
+        for (variant, expected) in cases {
+            let encoded = serde_json::to_value(variant).expect("serialize HookPoint");
+            assert_eq!(encoded, json!(expected));
+            let decoded: HookPoint =
+                serde_json::from_value(encoded).expect("deserialize HookPoint");
+            assert_eq!(decoded, variant);
+        }
     }
 }

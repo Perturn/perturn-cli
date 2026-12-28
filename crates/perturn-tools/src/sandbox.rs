@@ -1,12 +1,18 @@
 //! OS-level shell command sandboxing helper (`bwrap` on Linux, `sandbox-exec` Seatbelt on macOS,
-//! secret-scrubbed PowerShell on Windows) with API key environment scrubbing.
+//! secret-scrubbed restricted PowerShell on Windows) with comprehensive secret environment
+//! scrubbing.
 
+use std::fmt;
 use std::path::Path;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
-/// Sensitive API key environment variables scrubbed from child shell processes whenever
+/// Legacy configuration alias accepted for [`SandboxMode::WorkspaceWrite`].
+pub const WORKSPACE_ONLY_ALIAS: &str = "workspace-only";
+
+/// Sensitive environment variables explicitly scrubbed from child shell processes whenever
 /// sandboxing is active.
 pub const SCRUBBED_SECRET_ENV_VARS: &[&str] = &[
     "OPENAI_API_KEY",
@@ -14,24 +20,105 @@ pub const SCRUBBED_SECRET_ENV_VARS: &[&str] = &[
     "OPENROUTER_API_KEY",
     "GEMINI_API_KEY",
     "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "PERTURN_API_KEY",
+    "PERTURN_TOKEN",
+    "STRIPE_SECRET_KEY",
+    "SLACK_TOKEN",
+    "DATABASE_URL",
+    "NPM_TOKEN",
+    "CARGO_REGISTRY_TOKEN",
+];
+
+/// Suffixes matched (case-insensitively) against the current process environment to scrub
+/// additional secrets from sandboxed child processes.
+const SENSITIVE_ENV_SUFFIXES: &[&str] = &[
+    "_API_KEY",
+    "_SECRET_KEY",
+    "_ACCESS_TOKEN",
+    "_AUTH_TOKEN",
+    "_PRIVATE_KEY",
+    "_PASSWORD",
 ];
 
 /// Isolation tier applied to spawned shell commands.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SandboxMode {
     /// No OS sandbox or environment scrubbing (standard shell execution).
     #[default]
     Off,
-    /// Restrict filesystem writes to the workspace (and `/tmp`) while scrubbing secret env vars.
-    WorkspaceOnly,
+    /// Read-only workspace (no filesystem writes outside `/tmp` where supported), network disabled
+    /// where supported, and full secret environment scrubbing.
+    ReadOnly,
+    /// Restrict filesystem writes to the workspace (and `/tmp`), allow network access, and scrub
+    /// secret environment variables.
+    #[serde(alias = "workspace-only")]
+    WorkspaceWrite,
     /// Restrict filesystem writes to the workspace (and `/tmp`), disable network access where
-    /// supported by the OS sandbox, and scrub secret env vars.
+    /// supported by the OS sandbox, and scrub secret environment variables.
     WorkspaceOffline,
 }
 
+impl SandboxMode {
+    /// Canonical kebab-case string representation used in config files and CLI flags.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::ReadOnly => "read-only",
+            Self::WorkspaceWrite => "workspace-write",
+            Self::WorkspaceOffline => "workspace-offline",
+        }
+    }
+
+    /// Compact label for status bars and TUI badges.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::ReadOnly => "ro",
+            Self::WorkspaceWrite => "ws",
+            Self::WorkspaceOffline => "offline",
+        }
+    }
+
+    /// Advances to the next sandbox mode for interactive TUI cycling.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::ReadOnly,
+            Self::ReadOnly => Self::WorkspaceWrite,
+            Self::WorkspaceWrite => Self::WorkspaceOffline,
+            Self::WorkspaceOffline => Self::Off,
+        }
+    }
+}
+
+impl fmt::Display for SandboxMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SandboxMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "read-only" | "readonly" => Ok(Self::ReadOnly),
+            "workspace-write" | WORKSPACE_ONLY_ALIAS | "workspace" => Ok(Self::WorkspaceWrite),
+            "workspace-offline" | "offline" => Ok(Self::WorkspaceOffline),
+            other => Err(format!(
+                "unknown sandbox mode '{other}'; expected one of: off, read-only, workspace-write, workspace-offline"
+            )),
+        }
+    }
+}
+
 /// Concrete sandboxing mechanism chosen for a built command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SandboxBackend {
     None,
     Bubblewrap,
@@ -40,16 +127,82 @@ pub enum SandboxBackend {
     FallbackUnwrapped,
 }
 
+impl SandboxBackend {
+    /// Canonical kebab-case name of this backend for diagnostics and status reporting.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Bubblewrap => "bubblewrap",
+            Self::Seatbelt => "seatbelt",
+            Self::WindowsRestrictedEnv => "windows-restricted-env",
+            Self::FallbackUnwrapped => "fallback-unwrapped",
+        }
+    }
+}
+
+impl fmt::Display for SandboxBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Detailed result containing the configured [`tokio::process::Command`], chosen backend, and an
-/// optional human-readable fallback note when the preferred OS sandbox binary is unavailable.
+/// optional human-readable fallback note when the preferred OS sandbox binary is unavailable or
+/// provides partial isolation.
 pub struct SandboxCommand {
     pub command: Command,
     pub backend: SandboxBackend,
     pub fallback_reason: Option<String>,
 }
 
+/// Returns `true` if `name` matches an explicit scrubbed secret variable or a sensitive suffix
+/// (`_API_KEY`, `_SECRET_KEY`, `_ACCESS_TOKEN`, `_AUTH_TOKEN`, `_PRIVATE_KEY`, `_PASSWORD`).
+pub fn is_sensitive_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    SCRUBBED_SECRET_ENV_VARS.contains(&upper.as_str())
+        || SENSITIVE_ENV_SUFFIXES
+            .iter()
+            .any(|suffix| upper.ends_with(suffix))
+}
+
+/// Detects the active [`SandboxBackend`] on the current host for `mode` without constructing a
+/// shell command (useful for CLI/TUI status indicators and `doctor` diagnostics).
+pub fn detect_sandbox_backend(mode: SandboxMode) -> SandboxBackend {
+    if mode == SandboxMode::Off {
+        return SandboxBackend::None;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if find_in_path("bwrap") {
+            SandboxBackend::Bubblewrap
+        } else {
+            SandboxBackend::FallbackUnwrapped
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if Path::new("/usr/bin/sandbox-exec").is_file() || find_in_path("sandbox-exec") {
+            SandboxBackend::Seatbelt
+        } else {
+            SandboxBackend::FallbackUnwrapped
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        SandboxBackend::WindowsRestrictedEnv
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        SandboxBackend::FallbackUnwrapped
+    }
+}
+
 /// Builds a [`tokio::process::Command`] configured for `mode` inside `cwd`, scrubbing sensitive
-/// API key environment variables whenever `mode != SandboxMode::Off`.
+/// environment variables whenever `mode != SandboxMode::Off`.
 pub fn build_sandboxed_command(command: &str, cwd: &Path, mode: SandboxMode) -> Command {
     build_sandboxed_command_detailed(command, cwd, mode).command
 }
@@ -63,7 +216,7 @@ pub fn build_sandboxed_command_detailed(
 ) -> SandboxCommand {
     if mode == SandboxMode::Off {
         let mut cmd = build_plain_shell(command);
-        cmd.current_dir(cwd);
+        cmd.current_dir(cwd).kill_on_drop(true);
         return SandboxCommand {
             command: cmd,
             backend: SandboxBackend::None,
@@ -83,7 +236,7 @@ pub fn build_sandboxed_command_detailed(
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let mut built = {
         let mut cmd = build_plain_shell(command);
-        cmd.current_dir(cwd);
+        cmd.current_dir(cwd).kill_on_drop(true);
         SandboxCommand {
             command: cmd,
             backend: SandboxBackend::FallbackUnwrapped,
@@ -94,46 +247,62 @@ pub fn build_sandboxed_command_detailed(
         }
     };
 
+    built.command.kill_on_drop(true);
     scrub_secret_env(&mut built.command);
     built
 }
 
-/// Constructs the `bwrap` argument list for Linux workspace isolation.
+/// Constructs the `bwrap` argument list for Linux filesystem and network isolation.
 pub fn bwrap_args(cwd: &Path, command: &str, mode: SandboxMode) -> Vec<String> {
     let cwd_str = cwd.to_string_lossy().into_owned();
-    let mut args = vec![
-        "--ro-bind".to_string(),
-        "/".to_string(),
-        "/".to_string(),
-        "--bind".to_string(),
-        cwd_str.clone(),
-        cwd_str.clone(),
+    let mut args = vec!["--ro-bind".to_string(), "/".to_string(), "/".to_string()];
+    if matches!(
+        mode,
+        SandboxMode::WorkspaceWrite | SandboxMode::WorkspaceOffline | SandboxMode::Off
+    ) {
+        args.extend(["--bind".to_string(), cwd_str.clone(), cwd_str.clone()]);
+    }
+    args.extend([
         "--dev".to_string(),
         "/dev".to_string(),
         "--proc".to_string(),
         "/proc".to_string(),
         "--tmpfs".to_string(),
         "/tmp".to_string(),
-        "--chdir".to_string(),
-        cwd_str,
-    ];
-    if mode == SandboxMode::WorkspaceOffline {
+    ]);
+    if matches!(mode, SandboxMode::ReadOnly | SandboxMode::WorkspaceOffline) {
         args.push("--unshare-net".to_string());
     }
-    args.push("--".to_string());
-    args.push("sh".to_string());
-    args.push("-c".to_string());
-    args.push(command.to_string());
+    args.extend([
+        "--chdir".to_string(),
+        cwd_str,
+        "--".to_string(),
+        "sh".to_string(),
+        "-c".to_string(),
+        command.to_string(),
+    ]);
     args
 }
 
-/// Generates a macOS Seatbelt (`sandbox-exec -p`) profile permitting reads and restricting writes
-/// strictly to `cwd` and `/tmp` (plus denying network for [`SandboxMode::WorkspaceOffline`]).
+/// Generates a macOS Seatbelt (`sandbox-exec -p`) profile permitting reads, restricting writes
+/// according to `mode`, and denying network for [`SandboxMode::ReadOnly`] and
+/// [`SandboxMode::WorkspaceOffline`].
 pub fn seatbelt_profile(cwd: &Path, mode: SandboxMode) -> String {
-    let escaped_cwd = escape_seatbelt_string(&cwd.to_string_lossy());
+    let write_rule = match mode {
+        SandboxMode::ReadOnly => {
+            "(allow file-write* (subpath \"/tmp\") (subpath \"/private/tmp\") (literal \"/dev/null\"))"
+                .to_string()
+        }
+        SandboxMode::WorkspaceWrite | SandboxMode::WorkspaceOffline | SandboxMode::Off => {
+            let escaped_cwd = escape_seatbelt_string(&cwd.to_string_lossy());
+            format!(
+                "(allow file-write* (subpath \"{escaped_cwd}\") (subpath \"/tmp\") (subpath \"/private/tmp\") (literal \"/dev/null\"))"
+            )
+        }
+    };
     let network_rule = match mode {
-        SandboxMode::WorkspaceOffline => "(deny network*)",
-        SandboxMode::WorkspaceOnly | SandboxMode::Off => "(allow network*)",
+        SandboxMode::ReadOnly | SandboxMode::WorkspaceOffline => "(deny network*)",
+        SandboxMode::WorkspaceWrite | SandboxMode::Off => "(allow network*)",
     };
     format!(
         "(version 1)\n\
@@ -142,7 +311,7 @@ pub fn seatbelt_profile(cwd: &Path, mode: SandboxMode) -> String {
          (allow sysctl-read)\n\
          (allow mach*)\n\
          (allow file-read*)\n\
-         (allow file-write* (subpath \"{escaped_cwd}\") (subpath \"/tmp\") (subpath \"/private/tmp\") (literal \"/dev/null\"))\n\
+         {write_rule}\n\
          {network_rule}\n"
     )
 }
@@ -173,13 +342,22 @@ fn scrub_secret_env(cmd: &mut Command) {
     for var in SCRUBBED_SECRET_ENV_VARS {
         cmd.env_remove(var);
     }
+    for (key, _) in std::env::vars_os() {
+        if let Some(name) = key.to_str()
+            && is_sensitive_env_name(name)
+        {
+            cmd.env_remove(&key);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn build_linux_sandbox(command: &str, cwd: &Path, mode: SandboxMode) -> SandboxCommand {
     if find_in_path("bwrap") {
         let mut cmd = Command::new("bwrap");
-        cmd.args(bwrap_args(cwd, command, mode)).current_dir(cwd);
+        cmd.args(bwrap_args(cwd, command, mode))
+            .current_dir(cwd)
+            .kill_on_drop(true);
         SandboxCommand {
             command: cmd,
             backend: SandboxBackend::Bubblewrap,
@@ -187,12 +365,12 @@ fn build_linux_sandbox(command: &str, cwd: &Path, mode: SandboxMode) -> SandboxC
         }
     } else {
         let mut cmd = build_plain_shell(command);
-        cmd.current_dir(cwd);
+        cmd.current_dir(cwd).kill_on_drop(true);
         SandboxCommand {
             command: cmd,
             backend: SandboxBackend::FallbackUnwrapped,
             fallback_reason: Some(
-                "bwrap is not installed; falling back to unsandboxed shell with scrubbed API key env vars"
+                "bwrap is not installed; falling back to unsandboxed shell with scrubbed secret env vars"
                     .to_string(),
             ),
         }
@@ -205,7 +383,8 @@ fn build_macos_sandbox(command: &str, cwd: &Path, mode: SandboxMode) -> SandboxC
         let profile = seatbelt_profile(cwd, mode);
         let mut cmd = Command::new("sandbox-exec");
         cmd.args(["-p", &profile, "sh", "-c", command])
-            .current_dir(cwd);
+            .current_dir(cwd)
+            .kill_on_drop(true);
         SandboxCommand {
             command: cmd,
             backend: SandboxBackend::Seatbelt,
@@ -213,32 +392,72 @@ fn build_macos_sandbox(command: &str, cwd: &Path, mode: SandboxMode) -> SandboxC
         }
     } else {
         let mut cmd = build_plain_shell(command);
-        cmd.current_dir(cwd);
+        cmd.current_dir(cwd).kill_on_drop(true);
         SandboxCommand {
             command: cmd,
             backend: SandboxBackend::FallbackUnwrapped,
             fallback_reason: Some(
-                "sandbox-exec is not available; falling back to unsandboxed shell with scrubbed API key env vars"
+                "sandbox-exec is not available; falling back to unsandboxed shell with scrubbed secret env vars"
                     .to_string(),
             ),
         }
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+fn windows_display_path(cwd: &Path) -> String {
+    let raw = cwd.to_string_lossy();
+    raw.strip_prefix(r"\\?\")
+        .filter(|rest| !rest.starts_with(r"UNC\"))
+        .unwrap_or(raw.as_ref())
+        .to_string()
+}
+
+#[cfg(any(windows, test))]
+fn windows_command_script(command: &str, mode: SandboxMode) -> String {
+    if mode == SandboxMode::ReadOnly {
+        format!(
+            "$ErrorActionPreference='Stop'; Set-Location -LiteralPath $env:PERTURN_SANDBOX_CWD; {command}"
+        )
+    } else {
+        command.to_string()
+    }
+}
+
+#[cfg(any(windows, test))]
 fn build_windows_sandbox(command: &str, cwd: &Path, mode: SandboxMode) -> SandboxCommand {
+    let script = windows_command_script(command, mode);
     let mut cmd = Command::new("powershell");
     cmd.args([
         "-NoLogo",
         "-NoProfile",
         "-NonInteractive",
+        "-ExecutionPolicy",
+        "Restricted",
         "-Command",
-        command,
+        &script,
     ])
-    .current_dir(cwd);
-    let fallback_reason = (mode == SandboxMode::WorkspaceOffline).then(|| {
-        "Windows shell sandboxing scrubs secret env vars and pins workspace cwd (network isolation requires AppContainer)".to_string()
-    });
+    .current_dir(cwd)
+    .env("PERTURN_SANDBOX_MODE", mode.as_str())
+    .env("PERTURN_SANDBOX_CWD", windows_display_path(cwd))
+    .kill_on_drop(true);
+
+    let fallback_reason = match mode {
+        SandboxMode::Off => None,
+        SandboxMode::ReadOnly => Some(
+            "Windows shell sandboxing scrubs secret env vars, enforces Restricted execution policy, and pins workspace cwd (kernel read-only filesystem and network isolation require AppContainer/WSL)"
+                .to_string(),
+        ),
+        SandboxMode::WorkspaceWrite => Some(
+            "Windows shell sandboxing scrubs secret env vars, enforces Restricted execution policy, and pins workspace cwd (kernel write isolation requires AppContainer/WSL)"
+                .to_string(),
+        ),
+        SandboxMode::WorkspaceOffline => Some(
+            "Windows shell sandboxing scrubs secret env vars, enforces Restricted execution policy, and pins workspace cwd (kernel write and network isolation require AppContainer/WSL)"
+                .to_string(),
+        ),
+    };
+
     SandboxCommand {
         command: cmd,
         backend: SandboxBackend::WindowsRestrictedEnv,
@@ -261,54 +480,268 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn sandbox_scrubs_secret_env_vars_only_when_enabled() {
+    fn sandbox_mode_round_trip_aliases_labels_and_cycling() {
+        assert_eq!(SandboxMode::default(), SandboxMode::Off);
+        assert_eq!(SandboxMode::Off.as_str(), "off");
+        assert_eq!(SandboxMode::ReadOnly.as_str(), "read-only");
+        assert_eq!(SandboxMode::WorkspaceWrite.as_str(), "workspace-write");
+        assert_eq!(SandboxMode::WorkspaceOffline.as_str(), "workspace-offline");
+
+        assert_eq!(SandboxMode::Off.label(), "off");
+        assert_eq!(SandboxMode::ReadOnly.label(), "ro");
+        assert_eq!(SandboxMode::WorkspaceWrite.label(), "ws");
+        assert_eq!(SandboxMode::WorkspaceOffline.label(), "offline");
+
+        assert_eq!(SandboxMode::Off.to_string(), "off");
+        assert_eq!(SandboxMode::ReadOnly.to_string(), "read-only");
+        assert_eq!(SandboxMode::WorkspaceWrite.to_string(), "workspace-write");
+        assert_eq!(
+            SandboxMode::WorkspaceOffline.to_string(),
+            "workspace-offline"
+        );
+
+        // Full cycle Off -> ReadOnly -> WorkspaceWrite -> WorkspaceOffline -> Off.
+        assert_eq!(SandboxMode::Off.next(), SandboxMode::ReadOnly);
+        assert_eq!(SandboxMode::ReadOnly.next(), SandboxMode::WorkspaceWrite);
+        assert_eq!(
+            SandboxMode::WorkspaceWrite.next(),
+            SandboxMode::WorkspaceOffline
+        );
+        assert_eq!(SandboxMode::WorkspaceOffline.next(), SandboxMode::Off);
+
+        // FromStr canonical names and accepted aliases.
+        assert_eq!("off".parse::<SandboxMode>(), Ok(SandboxMode::Off));
+        assert_eq!(
+            "read-only".parse::<SandboxMode>(),
+            Ok(SandboxMode::ReadOnly)
+        );
+        assert_eq!("readonly".parse::<SandboxMode>(), Ok(SandboxMode::ReadOnly));
+        assert_eq!(
+            "workspace-write".parse::<SandboxMode>(),
+            Ok(SandboxMode::WorkspaceWrite)
+        );
+        assert_eq!(
+            WORKSPACE_ONLY_ALIAS.parse::<SandboxMode>(),
+            Ok(SandboxMode::WorkspaceWrite)
+        );
+        assert_eq!(
+            "workspace".parse::<SandboxMode>(),
+            Ok(SandboxMode::WorkspaceWrite)
+        );
+        assert_eq!(
+            "workspace-offline".parse::<SandboxMode>(),
+            Ok(SandboxMode::WorkspaceOffline)
+        );
+        assert_eq!(
+            "offline".parse::<SandboxMode>(),
+            Ok(SandboxMode::WorkspaceOffline)
+        );
+        assert_eq!(
+            "  WORKSPACE-ONLY ".parse::<SandboxMode>(),
+            Ok(SandboxMode::WorkspaceWrite)
+        );
+        assert!("bogus".parse::<SandboxMode>().is_err());
+
+        // Serde compatibility including legacy "workspace-only" alias.
+        assert_eq!(
+            serde_json::from_str::<SandboxMode>("\"workspace-only\"").expect("alias"),
+            SandboxMode::WorkspaceWrite
+        );
+        assert_eq!(
+            serde_json::to_string(&SandboxMode::WorkspaceWrite).expect("serialize"),
+            "\"workspace-write\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SandboxMode::ReadOnly).expect("serialize"),
+            "\"read-only\""
+        );
+    }
+
+    #[test]
+    fn sensitive_env_name_matches_explicit_list_and_suffixes() {
+        for secret in SCRUBBED_SECRET_ENV_VARS {
+            assert!(
+                is_sensitive_env_name(secret),
+                "explicit secret {secret} must match"
+            );
+            assert!(
+                is_sensitive_env_name(&secret.to_ascii_lowercase()),
+                "lowercase {secret} must match"
+            );
+        }
+        for sample in [
+            "CUSTOM_API_KEY",
+            "acme_secret_key",
+            "OAUTH_ACCESS_TOKEN",
+            "SERVICE_AUTH_TOKEN",
+            "SSH_PRIVATE_KEY",
+            "POSTGRES_PASSWORD",
+        ] {
+            assert!(
+                is_sensitive_env_name(sample),
+                "{sample} should be sensitive"
+            );
+        }
+        for safe in ["PATH", "HOME", "CARGO_HOME", "RUST_LOG", "TERM", "USER"] {
+            assert!(
+                !is_sensitive_env_name(safe),
+                "{safe} should not be sensitive"
+            );
+        }
+    }
+
+    #[test]
+    fn sandbox_scrubs_secret_env_vars_for_all_active_modes() {
         let dir = tempdir().expect("tempdir");
 
-        let off_cmd = build_sandboxed_command("echo ok", dir.path(), SandboxMode::Off);
+        let off_cmd = build_sandboxed_command_detailed("echo ok", dir.path(), SandboxMode::Off);
+        assert_eq!(off_cmd.backend, SandboxBackend::None);
+        assert!(off_cmd.fallback_reason.is_none());
         let off_removed: Vec<&OsStr> = off_cmd
+            .command
             .as_std()
             .get_envs()
             .filter_map(|(k, v)| v.is_none().then_some(k))
             .collect();
         assert_eq!(off_removed.len(), 0);
 
-        let on_cmd = build_sandboxed_command("echo ok", dir.path(), SandboxMode::WorkspaceOnly);
-        let on_removed: Vec<&OsStr> = on_cmd
-            .as_std()
-            .get_envs()
-            .filter_map(|(k, v)| v.is_none().then_some(k))
-            .collect();
-        for secret in SCRUBBED_SECRET_ENV_VARS {
-            assert!(
-                on_removed.contains(&OsStr::new(secret)),
-                "expected {secret} to be scrubbed"
-            );
+        for mode in [
+            SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::WorkspaceOffline,
+        ] {
+            let built = build_sandboxed_command_detailed("echo ok", dir.path(), mode);
+            assert_eq!(built.backend, detect_sandbox_backend(mode));
+            let removed: Vec<&OsStr> = built
+                .command
+                .as_std()
+                .get_envs()
+                .filter_map(|(k, v)| v.is_none().then_some(k))
+                .collect();
+            for secret in SCRUBBED_SECRET_ENV_VARS {
+                assert!(
+                    removed.contains(&OsStr::new(secret)),
+                    "expected {secret} to be scrubbed in mode {mode}"
+                );
+            }
+            assert_eq!(built.command.as_std().get_current_dir(), Some(dir.path()));
         }
-        assert_eq!(on_cmd.as_std().get_current_dir(), Some(dir.path()));
     }
 
     #[test]
-    fn bwrap_args_include_unshare_net_only_for_offline_mode() {
+    fn detect_sandbox_backend_matches_off_and_active_modes() {
+        assert_eq!(
+            detect_sandbox_backend(SandboxMode::Off),
+            SandboxBackend::None
+        );
+        for mode in [
+            SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::WorkspaceOffline,
+        ] {
+            let backend = detect_sandbox_backend(mode);
+            assert_ne!(backend, SandboxBackend::None);
+            #[cfg(windows)]
+            assert_eq!(backend, SandboxBackend::WindowsRestrictedEnv);
+        }
+    }
+
+    #[test]
+    fn bwrap_args_enforce_read_only_workspace_write_and_offline_modes() {
         let cwd = Path::new("/workspace/demo");
-        let online = bwrap_args(cwd, "cargo test", SandboxMode::WorkspaceOnly);
-        assert!(online.contains(&"--ro-bind".to_string()));
-        assert!(online.contains(&"--bind".to_string()));
-        assert!(!online.contains(&"--unshare-net".to_string()));
+
+        let ro = bwrap_args(cwd, "ls -la", SandboxMode::ReadOnly);
+        assert!(ro.contains(&"--ro-bind".to_string()));
+        assert!(!ro.contains(&"--bind".to_string()));
+        assert!(ro.contains(&"--dev".to_string()));
+        assert!(ro.contains(&"--proc".to_string()));
+        assert!(ro.contains(&"--tmpfs".to_string()));
+        assert!(ro.contains(&"--unshare-net".to_string()));
+        assert!(ro.contains(&"--chdir".to_string()));
+        assert_eq!(ro.last().map(String::as_str), Some("ls -la"));
+
+        let ws = bwrap_args(cwd, "cargo test", SandboxMode::WorkspaceWrite);
+        assert!(ws.contains(&"--ro-bind".to_string()));
+        assert!(ws.contains(&"--bind".to_string()));
+        assert!(!ws.contains(&"--unshare-net".to_string()));
 
         let offline = bwrap_args(cwd, "cargo test", SandboxMode::WorkspaceOffline);
+        assert!(offline.contains(&"--ro-bind".to_string()));
+        assert!(offline.contains(&"--bind".to_string()));
         assert!(offline.contains(&"--unshare-net".to_string()));
         assert_eq!(offline.last().map(String::as_str), Some("cargo test"));
     }
 
     #[test]
-    fn seatbelt_profile_restricts_writes_and_toggles_network() {
+    fn seatbelt_profile_enforces_all_three_active_modes() {
         let cwd = Path::new("/Users/dev/project");
-        let online = seatbelt_profile(cwd, SandboxMode::WorkspaceOnly);
-        assert!(online.contains("(subpath \"/Users/dev/project\")"));
-        assert!(online.contains("(subpath \"/tmp\")"));
-        assert!(online.contains("(allow network*)"));
+
+        let ro = seatbelt_profile(cwd, SandboxMode::ReadOnly);
+        assert!(!ro.contains("(subpath \"/Users/dev/project\")"));
+        assert!(ro.contains("(subpath \"/tmp\")"));
+        assert!(ro.contains("(subpath \"/private/tmp\")"));
+        assert!(ro.contains("(literal \"/dev/null\")"));
+        assert!(ro.contains("(deny network*)"));
+
+        let ws = seatbelt_profile(cwd, SandboxMode::WorkspaceWrite);
+        assert!(ws.contains("(subpath \"/Users/dev/project\")"));
+        assert!(ws.contains("(subpath \"/tmp\")"));
+        assert!(ws.contains("(allow network*)"));
 
         let offline = seatbelt_profile(cwd, SandboxMode::WorkspaceOffline);
+        assert!(offline.contains("(subpath \"/Users/dev/project\")"));
         assert!(offline.contains("(deny network*)"));
+    }
+
+    #[test]
+    fn windows_sandbox_sets_restricted_policy_mode_env_and_read_only_guard() {
+        let cwd = Path::new(r"\\?\C:\workspace\demo");
+        assert_eq!(windows_display_path(cwd), r"C:\workspace\demo");
+
+        for mode in [
+            SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::WorkspaceOffline,
+        ] {
+            let built = build_windows_sandbox("echo ok", cwd, mode);
+            assert_eq!(built.backend, SandboxBackend::WindowsRestrictedEnv);
+            assert!(
+                built
+                    .fallback_reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("AppContainer/WSL"))
+            );
+
+            let std_cmd = built.command.as_std();
+            assert_eq!(std_cmd.get_program(), OsStr::new("powershell"));
+            let args: Vec<&OsStr> = std_cmd.get_args().collect();
+            assert!(args.contains(&OsStr::new("-ExecutionPolicy")));
+            assert!(args.contains(&OsStr::new("Restricted")));
+            assert!(args.contains(&OsStr::new("-NoProfile")));
+            assert!(args.contains(&OsStr::new("-NonInteractive")));
+
+            let script = args
+                .last()
+                .copied()
+                .and_then(OsStr::to_str)
+                .expect("command arg");
+            if mode == SandboxMode::ReadOnly {
+                assert!(script.contains("$ErrorActionPreference='Stop'"));
+                assert!(script.contains("Set-Location -LiteralPath $env:PERTURN_SANDBOX_CWD"));
+                assert!(script.ends_with("echo ok"));
+            } else {
+                assert_eq!(script, "echo ok");
+            }
+
+            let envs: Vec<(&OsStr, Option<&OsStr>)> = std_cmd.get_envs().collect();
+            assert!(envs.contains(&(
+                OsStr::new("PERTURN_SANDBOX_MODE"),
+                Some(OsStr::new(mode.as_str()))
+            )));
+            assert!(envs.contains(&(
+                OsStr::new("PERTURN_SANDBOX_CWD"),
+                Some(OsStr::new(r"C:\workspace\demo"))
+            )));
+        }
     }
 }

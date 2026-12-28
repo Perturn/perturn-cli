@@ -322,28 +322,44 @@ pub struct AgentSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HookEvent {
+    SessionStart,
     BeforeTurn,
     BeforeToolCall,
     AfterToolResult,
     AfterTurn,
+    PreCompact,
+    PostCompact,
+    #[serde(alias = "stop")]
+    OnStop,
+    SubagentStop,
 }
 
 impl HookEvent {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::SessionStart => "session_start",
             Self::BeforeTurn => "before_turn",
             Self::BeforeToolCall => "before_tool_call",
             Self::AfterToolResult => "after_tool_result",
             Self::AfterTurn => "after_turn",
+            Self::PreCompact => "pre_compact",
+            Self::PostCompact => "post_compact",
+            Self::OnStop => "on_stop",
+            Self::SubagentStop => "subagent_stop",
         }
     }
 
     pub const fn to_hook_point(self) -> HookPoint {
         match self {
+            Self::SessionStart => HookPoint::SessionStart,
             Self::BeforeTurn => HookPoint::BeforeTurn,
             Self::BeforeToolCall => HookPoint::BeforeToolCall,
             Self::AfterToolResult => HookPoint::AfterToolResult,
             Self::AfterTurn => HookPoint::AfterTurn,
+            Self::PreCompact => HookPoint::PreCompact,
+            Self::PostCompact => HookPoint::PostCompact,
+            Self::OnStop => HookPoint::OnStop,
+            Self::SubagentStop => HookPoint::SubagentStop,
         }
     }
 }
@@ -1002,5 +1018,72 @@ command = ["../outside/script.sh"]
             reloaded.verify_or_pin("demo", &d3),
             PluginPinStatus::Drifted { expected, actual } if expected == d1 && actual == d3
         ));
+    }
+
+    #[test]
+    fn parses_expanded_hook_events_and_stop_alias() {
+        let toml_src = r#"
+[plugin]
+id = "acme/lifecycle-hooks"
+name = "Lifecycle Hooks"
+version = "0.3.0"
+
+[[hooks]]
+event = "session_start"
+command = ["sh", "hooks/start.sh"]
+
+[[hooks]]
+event = "pre_compact"
+command = ["sh", "hooks/pre_compact.sh"]
+
+[[hooks]]
+event = "post_compact"
+command = ["sh", "hooks/post_compact.sh"]
+
+[[hooks]]
+event = "on_stop"
+command = ["sh", "hooks/on_stop.sh"]
+
+[[hooks]]
+event = "stop"
+command = ["sh", "hooks/stop_alias.sh"]
+
+[[hooks]]
+event = "subagent_stop"
+command = ["sh", "hooks/subagent_stop.sh"]
+"#;
+
+        let manifest = PluginManifest::parse_toml(toml_src).expect("parse expanded hooks");
+        let events: Vec<HookEvent> = manifest.hooks.iter().map(|h| h.event).collect();
+        assert_eq!(
+            events,
+            vec![
+                HookEvent::SessionStart,
+                HookEvent::PreCompact,
+                HookEvent::PostCompact,
+                HookEvent::OnStop,
+                HookEvent::OnStop,
+                HookEvent::SubagentStop,
+            ]
+        );
+        assert_eq!(HookEvent::SessionStart.as_str(), "session_start");
+        assert_eq!(
+            HookEvent::SessionStart.to_hook_point(),
+            HookPoint::SessionStart
+        );
+        assert_eq!(HookEvent::PreCompact.as_str(), "pre_compact");
+        assert_eq!(HookEvent::PreCompact.to_hook_point(), HookPoint::PreCompact);
+        assert_eq!(HookEvent::PostCompact.as_str(), "post_compact");
+        assert_eq!(
+            HookEvent::PostCompact.to_hook_point(),
+            HookPoint::PostCompact
+        );
+        assert_eq!(HookEvent::OnStop.as_str(), "on_stop");
+        assert_eq!(HookEvent::OnStop.to_hook_point(), HookPoint::OnStop);
+        assert_eq!(HookEvent::SubagentStop.as_str(), "subagent_stop");
+        assert_eq!(
+            HookEvent::SubagentStop.to_hook_point(),
+            HookPoint::SubagentStop
+        );
     }
 }

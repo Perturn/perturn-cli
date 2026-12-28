@@ -12,6 +12,7 @@ pub mod app;
 pub mod clipboard;
 pub mod composer;
 pub mod diff_view;
+pub mod graphics;
 pub mod graphs;
 pub mod images;
 pub mod logo;
@@ -37,14 +38,16 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use futures_util::StreamExt as _;
-use perturn_core::{AgentSession, CheckpointRecord, format_budget_report};
+use perturn_core::{
+    AgentSession, CheckpointRecord, StatuslineContext, format_budget_report, render_statusline,
+};
 use perturn_mcp::{McpManager, McpServerSnapshot};
 use perturn_plugins::{PluginManager, PluginSlashCommand, PluginSnapshot};
 use perturn_protocol::{
     AgentEvent, ContentBlock, Message, NotifyLevel, TurnMode, UiRequest, UiResponse,
 };
 use perturn_session::{SessionSummary, SqliteSessionStore};
-use perturn_tools::{BackgroundTaskManager, UiPromptHandler};
+use perturn_tools::{BackgroundTaskManager, SandboxMode, UiPromptHandler};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use thiserror::Error;
@@ -57,6 +60,7 @@ pub use app::{
     ActiveOverlay, AppAction, AppInit, McpAppCommand, PluginAppCommand, ToolCardStatus,
     TranscriptEntry, TuiApp,
 };
+pub use graphics::{GraphicsPreference, TerminalGraphicsProtocol, detect_graphics_protocol};
 pub use theme::{Theme, ThemeKind};
 
 /// Options controlling the interactive terminal UI.
@@ -68,6 +72,8 @@ pub struct TuiOptions {
     pub compact_header: bool,
     pub skip_startup_animation: bool,
     pub theme: ThemeKind,
+    pub graphics_protocol: TerminalGraphicsProtocol,
+    pub statusline_command: Option<String>,
 }
 
 impl Default for TuiOptions {
@@ -78,6 +84,8 @@ impl Default for TuiOptions {
             compact_header: false,
             skip_startup_animation: false,
             theme: ThemeKind::Dark,
+            graphics_protocol: detect_graphics_protocol(),
+            statusline_command: None,
         }
     }
 }
@@ -134,6 +142,7 @@ enum WorkerCommand {
     },
     SwitchModel(String),
     SetEffort(Option<perturn_protocol::ReasoningEffort>),
+    SetSandbox(SandboxMode),
     RefreshModels,
     NewSession,
     ForkSession(Option<String>),
@@ -197,6 +206,7 @@ enum WorkerNotice {
         messages: Vec<Message>,
         note: String,
     },
+    StatuslineUpdated(Option<String>),
     InfoMessage(String),
     Error(String),
 }
@@ -252,6 +262,8 @@ pub async fn run_tui(
 ) -> Result<(), TuiError> {
     let steer_handle = session.steer_handle();
     let workspace = session.workspace().to_path_buf();
+    let statusline_cmd = options.statusline_command.clone();
+    let initial_sandbox = session.sandbox_mode();
     let mut app = TuiApp::new(AppInit {
         session_id: session.session_id(),
         provider: session.provider().to_string(),
@@ -262,6 +274,7 @@ pub async fn run_tui(
         initial_messages: session.messages().to_vec(),
     });
     app.reasoning_effort = session.reasoning_effort();
+    app.sandbox_mode = initial_sandbox;
     app.available_skills.clone_from(&session.rules().skills);
     if let Ok(guard) = plugins.lock() {
         app.plugin_commands = guard.commands();
@@ -289,6 +302,9 @@ pub async fn run_tui(
                 }
                 WorkerCommand::SetEffort(effort) => {
                     session.set_reasoning_effort(effort);
+                }
+                WorkerCommand::SetSandbox(mode) => {
+                    session.set_sandbox_mode(mode);
                 }
                 WorkerCommand::RefreshModels => {
                     let models = session.list_models().await;
@@ -461,13 +477,17 @@ pub async fn run_tui(
                         let _ = worker_notice_tx.send(WorkerNotice::InfoMessage(lines.join("\n")));
                     }
                 }
-                WorkerCommand::Shutdown => break,
+                WorkerCommand::Shutdown => {
+                    session.notify_stop("tui_exit").await;
+                    break;
+                }
             }
         }
     });
 
     // Fetch live provider/team models in the background right away for `/model` autocomplete.
     let _ = cmd_tx.send(WorkerCommand::RefreshModels);
+    spawn_statusline_refresh(statusline_cmd.as_deref(), &app, &workspace, &notice_tx);
 
     let mut guard = TerminalGuard::enter()?;
     let mut term_events = EventStream::new();
@@ -490,6 +510,14 @@ pub async fn run_tui(
                     }
                 }
                 app.apply_agent_event(ev);
+                if settled_cleanly {
+                    spawn_statusline_refresh(
+                        statusline_cmd.as_deref(),
+                        &app,
+                        &workspace,
+                        &notice_tx,
+                    );
+                }
                 if settled_cleanly && let Some(next_action) = app.take_next_followup_action() {
                     dispatch_action(
                         next_action,
@@ -763,6 +791,9 @@ fn apply_worker_notice(app: &mut TuiApp, notice: WorkerNotice) {
             app.set_toast("✓ Rewound checkpoint");
             app.push_notice(NotifyLevel::Info, note);
         }
+        WorkerNotice::StatuslineUpdated(text) => {
+            app.custom_statusline = text;
+        }
         WorkerNotice::InfoMessage(msg) => {
             app.push_notice(NotifyLevel::Info, msg);
         }
@@ -811,6 +842,9 @@ fn dispatch_action(
         }
         AppAction::SetEffort(effort) => {
             let _ = cmd_tx.send(WorkerCommand::SetEffort(effort));
+        }
+        AppAction::SetSandbox(mode) => {
+            let _ = cmd_tx.send(WorkerCommand::SetSandbox(mode));
         }
         AppAction::RefreshModels => {
             let _ = cmd_tx.send(WorkerCommand::RefreshModels);
@@ -1330,4 +1364,48 @@ async fn run_local_shell(command: &str, cwd: &Path) -> (String, Option<i32>) {
         Ok(Err(e)) => (format!("failed to spawn shell: {e}"), None),
         Err(_) => ("command timed out after 30s".to_string(), None),
     }
+}
+
+fn spawn_statusline_refresh(
+    command: Option<&str>,
+    app: &TuiApp,
+    workspace: &Path,
+    notice_tx: &mpsc::UnboundedSender<WorkerNotice>,
+) {
+    let Some(cmd) = command.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let turn_mode = match &app.turn_mode {
+        TurnMode::Agent => "agent",
+        TurnMode::Ask => "ask",
+        TurnMode::Plan => "plan",
+        TurnMode::Edit { .. } => "edit",
+    };
+    let pct = app
+        .context_used
+        .saturating_mul(100)
+        .checked_div(app.context_window)
+        .unwrap_or(0)
+        .min(100);
+    let ctx = StatuslineContext {
+        session_id: app.session_id.to_string(),
+        provider: app.provider.clone(),
+        model: app.model.clone(),
+        router_model: app.resolved_model.clone(),
+        turn_mode: turn_mode.to_string(),
+        effort: app.reasoning_effort.map(|e| e.to_string()),
+        sandbox_mode: app.sandbox_mode.as_str().to_string(),
+        cwd: workspace.to_string_lossy().into_owned(),
+        git_branch: app.git_branch.clone(),
+        context_pct: u8::try_from(pct).unwrap_or(100),
+        total_tokens: app.session_usage.input_tokens + app.session_usage.output_tokens,
+        cost_usd: app.session_usage.cost_usd.unwrap_or(0.0),
+    };
+    let command_str = cmd.to_string();
+    let workspace_dir = workspace.to_path_buf();
+    let tx = notice_tx.clone();
+    tokio::spawn(async move {
+        let rendered = render_statusline(&command_str, &ctx, &workspace_dir).await;
+        let _ = tx.send(WorkerNotice::StatuslineUpdated(rendered));
+    });
 }

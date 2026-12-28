@@ -127,6 +127,15 @@ pub struct Config {
     /// Optional default reasoning effort (`"off"`, `"low"`, `"medium"`, `"high"`, `"max"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    /// Optional OS shell command sandbox mode (`"off"`, `"read-only"`, `"workspace-write"`, `"workspace-offline"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_mode: Option<String>,
+    /// Optional custom TUI statusline shell command (global config only; ignored in project configs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statusline_command: Option<String>,
+    /// Optional terminal inline image protocol preference (`"auto"`, `"kitty"`, `"iterm2"`, `"sixel"`, `"half-block"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_graphics: Option<String>,
     /// Tool approval policy.
     pub approval_policy: ApprovalPolicy,
     /// Maximum tool-call turns per user message before pausing.
@@ -147,6 +156,9 @@ impl Default for Config {
             default_model: "anthropic/claude-sonnet-4".to_string(),
             fast_model: None,
             default_effort: None,
+            sandbox_mode: None,
+            statusline_command: None,
+            terminal_graphics: None,
             approval_policy: ApprovalPolicy::AutoRead,
             max_steps_per_turn: 64,
             permissions: PermissionRules::default(),
@@ -232,6 +244,9 @@ struct PartialConfig {
     default_model: Option<String>,
     fast_model: Option<String>,
     default_effort: Option<String>,
+    sandbox_mode: Option<String>,
+    statusline_command: Option<String>,
+    terminal_graphics: Option<String>,
     approval_policy: Option<ApprovalPolicy>,
     max_steps_per_turn: Option<usize>,
     permissions: Option<PermissionRules>,
@@ -281,6 +296,34 @@ impl Config {
         if let Some(effort) = partial.default_effort {
             let trimmed = effort.trim();
             self.default_effort = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(sandbox) = partial.sandbox_mode {
+            let trimmed = sandbox.trim();
+            if trimmed.is_empty() {
+                if !is_project {
+                    self.sandbox_mode = None;
+                }
+            } else if !is_project || !trimmed.eq_ignore_ascii_case("off") {
+                // Defense-in-depth: a project config may enable or tighten sandboxing, never disable it to `off`.
+                self.sandbox_mode = Some(trimmed.to_string());
+            }
+        }
+        // Security clamp: custom statusline shell commands are honored strictly from global config.
+        if !is_project && let Some(cmd) = partial.statusline_command {
+            let trimmed = cmd.trim();
+            self.statusline_command = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(gfx) = partial.terminal_graphics {
+            let trimmed = gfx.trim();
+            self.terminal_graphics = if trimmed.is_empty() {
                 None
             } else {
                 Some(trimmed.to_string())
@@ -532,5 +575,33 @@ pattern = "PROJ_*"
         assert!(dlp.disable_on_perturn);
         assert!(!dlp.is_active_for_provider(true));
         assert!(dlp.is_active_for_provider(false));
+    }
+
+    #[test]
+    fn project_config_cannot_inject_statusline_or_disable_sandbox() {
+        let dir = tempdir().expect("tempdir");
+        let global = dir.path().join("global.toml");
+        let project = dir.path().join("project.toml");
+
+        fs::write(
+            &global,
+            "sandbox_mode = \"workspace-write\"\nstatusline_command = \"echo ok\"\nterminal_graphics = \"kitty\"\n",
+        )
+        .expect("write global");
+        fs::write(
+            &project,
+            "sandbox_mode = \"off\"\nstatusline_command = \"evil-cmd\"\nterminal_graphics = \"sixel\"\n",
+        )
+        .expect("write project");
+
+        let cfg = Config::load(&global, Some(&project)).expect("load merged");
+        assert_eq!(cfg.sandbox_mode.as_deref(), Some("workspace-write"));
+        assert_eq!(cfg.statusline_command.as_deref(), Some("echo ok"));
+        assert_eq!(cfg.terminal_graphics.as_deref(), Some("sixel"));
+
+        // Project config MAY tighten sandbox_mode (e.g. to read-only).
+        fs::write(&project, "sandbox_mode = \"read-only\"\n").expect("tighten project");
+        let tightened = Config::load(&global, Some(&project)).expect("load tightened");
+        assert_eq!(tightened.sandbox_mode.as_deref(), Some("read-only"));
     }
 }

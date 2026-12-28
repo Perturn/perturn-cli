@@ -80,6 +80,16 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "Set or cycle reasoning effort / thinking budget (Shift+Tab)",
     },
     SlashCommand {
+        name: "/sandbox",
+        usage: "/sandbox [off|read-only|workspace-write|workspace-offline]",
+        description: "Set or cycle OS shell command sandbox isolation mode",
+    },
+    SlashCommand {
+        name: "/graphics",
+        usage: "/graphics [auto|kitty|iterm2|sixel|half-block]",
+        description: "Show or switch inline terminal graphics protocol",
+    },
+    SlashCommand {
         name: "/fork",
         usage: "/fork [title]",
         description: "Branch the current SQLite session into a new fork",

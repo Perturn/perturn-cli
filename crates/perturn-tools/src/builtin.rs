@@ -16,11 +16,11 @@ use grep_searcher::sinks::UTF8;
 use ignore::WalkBuilder;
 use perturn_protocol::{ToolResultContent, UiRequest, UiResponse};
 use serde_json::{Value, json};
-use tokio::process::Command;
 
 use crate::context::{TodoItem, ToolContext, compute_file_diff};
 use crate::images::load_image_or_svg;
 use crate::lsp::collect_post_edit_diagnostics;
+use crate::sandbox::{SandboxCommand, build_sandboxed_command_detailed};
 use crate::truncate::{DEFAULT_MAX_OUTPUT_BYTES, bound_output};
 use crate::{Tool, ToolError, ToolOutput, ToolSpec};
 
@@ -495,6 +495,18 @@ fn looks_like_foreground_daemon(cmd: &str) -> Option<&'static str> {
     None
 }
 
+fn build_bash_command(command: &str, ctx: &ToolContext) -> SandboxCommand {
+    let mut built =
+        build_sandboxed_command_detailed(command, &ctx.workspace_root, ctx.sandbox_mode);
+    built
+        .command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    built
+}
+
 #[async_trait]
 impl Tool for BashTool {
     fn spec(&self) -> ToolSpec {
@@ -527,22 +539,10 @@ impl Tool for BashTool {
             .unwrap_or(120)
             .clamp(1, 600);
 
-        let mut cmd = if cfg!(windows) {
-            let mut c = Command::new("powershell");
-            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
-            c
-        } else {
-            let mut c = Command::new("sh");
-            c.args(["-c", command]);
-            c
-        };
-        cmd.current_dir(&ctx.workspace_root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        let mut built = build_bash_command(command, ctx);
 
-        let child = cmd
+        let child = built
+            .command
             .spawn()
             .map_err(|e| ToolError::Execution(format!("spawn shell: {e}")))?;
 
@@ -809,4 +809,59 @@ fn require_str<'a>(input: &'a Value, field: &str) -> Result<&'a str, ToolError> 
         .get(field)
         .and_then(Value::as_str)
         .ok_or_else(|| ToolError::InvalidInput(format!("missing string field '{field}'")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    use perturn_protocol::TurnMode;
+    use tempfile::tempdir;
+
+    use crate::sandbox::{SandboxBackend, SandboxMode};
+
+    #[tokio::test]
+    async fn bash_tool_scrubs_openai_api_key_in_workspace_write_mode() {
+        let dir = tempdir().expect("tempdir");
+        let off_ctx = ToolContext::new(dir.path().to_path_buf(), TurnMode::Agent);
+        let ws_ctx = off_ctx.with_sandbox_mode(SandboxMode::WorkspaceWrite);
+        assert_eq!(off_ctx.sandbox_mode, SandboxMode::Off);
+        assert_eq!(ws_ctx.sandbox_mode, SandboxMode::WorkspaceWrite);
+
+        let off_built = build_bash_command("echo ok", &off_ctx);
+        assert_eq!(off_built.backend, SandboxBackend::None);
+        assert!(
+            !off_built
+                .command
+                .as_std()
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new("OPENAI_API_KEY") && v.is_none())
+        );
+
+        let ws_built = build_bash_command("echo ok", &ws_ctx);
+        assert_ne!(ws_built.backend, SandboxBackend::None);
+        assert!(
+            ws_built
+                .command
+                .as_std()
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new("OPENAI_API_KEY") && v.is_none()),
+            "expected BashTool to scrub OPENAI_API_KEY in WorkspaceWrite mode"
+        );
+
+        let check_cmd = if cfg!(windows) {
+            "if ($env:OPENAI_API_KEY) { Write-Output 'LEAKED' } else { Write-Output 'SCRUBBED' }"
+        } else {
+            "if [ -n \"${OPENAI_API_KEY:-}\" ]; then echo LEAKED; else echo SCRUBBED; fi"
+        };
+        let res = BashTool
+            .execute(json!({"command": check_cmd}), &ws_ctx)
+            .await
+            .expect("bash workspace-write execution");
+        assert!(!res.is_error, "unexpected error output: {:?}", res.content);
+        let rendered = format!("{:?}", res.content);
+        assert!(rendered.contains("SCRUBBED"), "output was: {rendered}");
+        assert!(!rendered.contains("LEAKED"), "output was: {rendered}");
+    }
 }

@@ -985,6 +985,7 @@ fn truncate_to_width(s: &str, max_width: usize) -> String {
     out
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let theme = app.theme;
     let (mode_label, mode_color) = match &app.turn_mode {
@@ -1031,6 +1032,15 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         ));
     }
 
+    if app.sandbox_mode != perturn_tools::SandboxMode::Off {
+        spans.push(Span::styled(
+            format!("sbx:{} ", app.sandbox_mode.label()),
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
     if let Some(branch) = &app.git_branch {
         spans.push(Span::styled(
             format!("⎇ {branch} "),
@@ -1074,6 +1084,16 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         format!(" │ {tok_label} tok{cost_suffix}"),
         theme.muted_style(),
     ));
+
+    if let Some(custom) = &app.custom_statusline
+        && !custom.is_empty()
+    {
+        spans.push(Span::styled(" │ ", theme.muted_style()));
+        spans.push(Span::styled(
+            custom.clone(),
+            Style::default().fg(theme.accent),
+        ));
+    }
 
     if let Some((toast, _)) = &app.status_toast {
         spans.push(Span::styled(" │ ", theme.muted_style()));
@@ -1988,6 +2008,7 @@ mod tests {
                 compact_header: false,
                 skip_startup_animation: true,
                 theme,
+                ..TuiOptions::default()
             },
             initial_messages: Vec::new(),
         })
@@ -2639,5 +2660,40 @@ mod tests {
             [crate::app::AppAction::InvokeSkill { name, args }]
                 if name == "rust-audit" && args == "check crates"
         ));
+    }
+
+    #[test]
+    fn v03_sandbox_graphics_and_custom_statusline_render_in_footer() {
+        let mut app = sample_app(ThemeKind::Dark);
+        app.composer.set_text("/sandbox workspace-write");
+        let actions = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            actions.as_slice(),
+            [crate::app::AppAction::SetSandbox(
+                perturn_tools::SandboxMode::WorkspaceWrite
+            )]
+        ));
+        assert_eq!(app.sandbox_mode, perturn_tools::SandboxMode::WorkspaceWrite);
+
+        app.composer.set_text("/graphics kitty");
+        let gfx_actions = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(gfx_actions.len(), 0);
+        assert_eq!(
+            app.graphics_protocol,
+            crate::graphics::TerminalGraphicsProtocol::Kitty
+        );
+
+        app.custom_statusline = Some("ci:green".to_string());
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).expect("terminal");
+        terminal.draw(|f| render(f, &app)).expect("draw");
+        let out = buffer_text(&terminal);
+        assert!(
+            out.contains("sbx:ws"),
+            "expected sandbox footer badge: {out}"
+        );
+        assert!(
+            out.contains("ci:green"),
+            "expected custom statusline in footer: {out}"
+        );
     }
 }

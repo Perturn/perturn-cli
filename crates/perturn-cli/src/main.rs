@@ -27,7 +27,8 @@ use perturn_plugins::{PluginManager, PluginTemplate, parse_remote_plugin_source}
 use perturn_protocol::{PROTOCOL_VERSION, ReasoningEffort, TurnMode};
 use perturn_session::SqliteSessionStore;
 use perturn_session::legacy::import_legacy_pi_dir;
-use perturn_tools::ToolRegistry;
+use perturn_tools::{SandboxMode, ToolRegistry, detect_sandbox_backend};
+use perturn_tui::detect_graphics_protocol;
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
@@ -47,7 +48,7 @@ struct Cli {
     #[arg(short = 'p', long = "print")]
     prompt: Option<String>,
 
-    /// Execution mode (tui, repl, print, json, rpc).
+    /// Execution mode (tui, repl, print, json, rpc, acp).
     #[arg(long, value_enum, default_value_t = RunMode::Tui)]
     mode: RunMode,
 
@@ -62,6 +63,10 @@ struct Cli {
     /// Reasoning effort / thinking budget (off, low, medium, high, max).
     #[arg(long, env = "PERTURN_EFFORT")]
     effort: Option<String>,
+
+    /// OS shell command sandbox mode (off, read-only, workspace-write, workspace-offline).
+    #[arg(long, env = "PERTURN_SANDBOX")]
+    sandbox: Option<String>,
 
     /// Disable local outbound secret redaction on tool outputs before LLM egress.
     #[arg(long = "no-redact")]
@@ -114,6 +119,7 @@ pub enum RunMode {
     Print,
     Json,
     Rpc,
+    Acp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -247,6 +253,8 @@ enum Commands {
         #[arg(value_enum)]
         shell: CompletionShell,
     },
+    /// Run as an Agent Client Protocol (ACP) v1 stdio server for Zed, JetBrains, Neovim, and Emacs.
+    Acp,
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -470,6 +478,37 @@ async fn main() -> Result<()> {
             print!("{}", generate_completion_script(shell));
             Ok(())
         }
+        Some(Commands::Acp) => {
+            let config = Config::load(&paths.config_file(), Some(&project_cfg))?;
+            let turn_mode = match cli.turn_mode {
+                CliTurnMode::Agent => TurnMode::Agent,
+                CliTurnMode::Ask => TurnMode::Ask,
+                CliTurnMode::Plan => TurnMode::Plan,
+            };
+            let effort_override = resolve_effort_override(cli.effort.as_deref(), &config)?;
+            let sandbox_mode = resolve_sandbox_override(cli.sandbox.as_deref(), &config)?;
+            run_agent(LaunchParams {
+                paths,
+                cwd,
+                config,
+                provider_override: cli.provider,
+                model_override: cli.model,
+                effort_override,
+                sandbox_mode,
+                no_redact: cli.no_redact,
+                mode: RunMode::Acp,
+                theme: cli.theme,
+                turn_mode,
+                prompt: None,
+                resume_session: cli.resume,
+                auto_approve: cli.yes,
+                worktree: cli.worktree,
+                max_turns: cli.max_turns,
+                max_budget_usd: cli.max_budget_usd,
+                output_schema: cli.output_schema,
+            })
+            .await
+        }
         None => {
             let config = Config::load(&paths.config_file(), Some(&project_cfg))?;
             let turn_mode = match cli.turn_mode {
@@ -477,19 +516,8 @@ async fn main() -> Result<()> {
                 CliTurnMode::Ask => TurnMode::Ask,
                 CliTurnMode::Plan => TurnMode::Plan,
             };
-            let effort_override =
-                match cli.effort.as_deref() {
-                    Some(raw) => Some(
-                        raw.parse::<ReasoningEffort>()
-                            .map_err(|e| anyhow::anyhow!(e))?,
-                    ),
-                    None => match config.default_effort.as_deref() {
-                        Some(raw) => Some(raw.parse::<ReasoningEffort>().map_err(|e| {
-                            anyhow::anyhow!("invalid default_effort in config: {e}")
-                        })?),
-                        None => None,
-                    },
-                };
+            let effort_override = resolve_effort_override(cli.effort.as_deref(), &config)?;
+            let sandbox_mode = resolve_sandbox_override(cli.sandbox.as_deref(), &config)?;
             // Support piping stdin into `-p` (e.g. `git diff | perturn -p "review this diff"`).
             let effective_prompt = merge_piped_stdin(cli.prompt, cli.mode)?;
             run_agent(LaunchParams {
@@ -499,6 +527,7 @@ async fn main() -> Result<()> {
                 provider_override: cli.provider,
                 model_override: cli.model,
                 effort_override,
+                sandbox_mode,
                 no_redact: cli.no_redact,
                 mode: cli.mode,
                 theme: cli.theme,
@@ -513,6 +542,36 @@ async fn main() -> Result<()> {
             })
             .await
         }
+    }
+}
+
+fn resolve_effort_override(
+    cli_effort: Option<&str>,
+    config: &Config,
+) -> Result<Option<ReasoningEffort>> {
+    match cli_effort {
+        Some(raw) => Ok(Some(
+            raw.parse::<ReasoningEffort>()
+                .map_err(|e| anyhow::anyhow!(e))?,
+        )),
+        None => match config.default_effort.as_deref() {
+            Some(raw) => Ok(Some(raw.parse::<ReasoningEffort>().map_err(|e| {
+                anyhow::anyhow!("invalid default_effort in config: {e}")
+            })?)),
+            None => Ok(None),
+        },
+    }
+}
+
+fn resolve_sandbox_override(cli_sandbox: Option<&str>, config: &Config) -> Result<SandboxMode> {
+    match cli_sandbox {
+        Some(raw) => raw.parse::<SandboxMode>().map_err(|e| anyhow::anyhow!(e)),
+        None => match config.sandbox_mode.as_deref() {
+            Some(raw) => raw
+                .parse::<SandboxMode>()
+                .map_err(|e| anyhow::anyhow!("invalid sandbox_mode in config: {e}")),
+            None => Ok(SandboxMode::Off),
+        },
     }
 }
 
@@ -1087,7 +1146,7 @@ fn run_config_command(
 }
 
 fn merge_piped_stdin(prompt: Option<String>, mode: RunMode) -> Result<Option<String>> {
-    if mode == RunMode::Rpc || io::stdin().is_terminal() {
+    if matches!(mode, RunMode::Rpc | RunMode::Acp) || io::stdin().is_terminal() {
         return Ok(prompt);
     }
     let mut piped = String::new();
@@ -1409,6 +1468,21 @@ fn run_doctor(
     }
     let trust = WorkspaceTrustStore::load(&paths.home_dir).check(cwd);
     println!("  workspace trust: {trust:?}");
+    let configured_sandbox = cfg
+        .sandbox_mode
+        .as_deref()
+        .and_then(|s| s.parse::<SandboxMode>().ok())
+        .unwrap_or(SandboxMode::Off);
+    let sandbox_backend = detect_sandbox_backend(if configured_sandbox == SandboxMode::Off {
+        SandboxMode::WorkspaceWrite
+    } else {
+        configured_sandbox
+    });
+    println!("  os sandbox:      mode={configured_sandbox} (available backend: {sandbox_backend})");
+    println!(
+        "  graphics:        detected={}",
+        detect_graphics_protocol().label()
+    );
 
     let global_mcp = paths.home_dir.join("mcp.json");
     let project_mcp = cwd.join(".perturn").join("mcp.json");

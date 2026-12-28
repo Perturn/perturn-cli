@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ToolError;
 use crate::lsp::LspManager;
+use crate::sandbox::SandboxMode;
 
 /// Maximum unified diff size attached directly to tool results / approval cards.
 const MAX_DIFF_BYTES: usize = 16 * 1024;
@@ -36,6 +37,7 @@ pub trait UiPromptHandler: Send + Sync {
 pub struct ToolContext {
     pub workspace_root: PathBuf,
     pub turn_mode: TurnMode,
+    pub sandbox_mode: SandboxMode,
     pub read_tracker: Arc<Mutex<HashSet<PathBuf>>>,
     pub todos: Arc<Mutex<Vec<TodoItem>>>,
     pub ui_handler: Option<Arc<dyn UiPromptHandler>>,
@@ -49,6 +51,7 @@ impl ToolContext {
         Self {
             workspace_root: canonical,
             turn_mode,
+            sandbox_mode: SandboxMode::Off,
             read_tracker: Arc::new(Mutex::new(HashSet::new())),
             todos: Arc::new(Mutex::new(Vec::new())),
             ui_handler: None,
@@ -61,6 +64,13 @@ impl ToolContext {
     pub fn with_turn_mode(&self, mode: TurnMode) -> Self {
         let mut copy = self.clone();
         copy.turn_mode = mode;
+        copy
+    }
+
+    #[must_use]
+    pub fn with_sandbox_mode(&self, mode: SandboxMode) -> Self {
+        let mut copy = self.clone();
+        copy.sandbox_mode = mode;
         copy
     }
 

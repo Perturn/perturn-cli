@@ -383,6 +383,100 @@ impl AgentHook for RpcHostHookPlugin {
             )
             .await;
     }
+
+    async fn on_session_start(&self, session_id: &str, workspace: &str) -> Option<String> {
+        let decision = self
+            .invoke(
+                HookPoint::SessionStart,
+                json!({
+                    "session_id": session_id,
+                    "workspace": workspace,
+                }),
+            )
+            .await?;
+        decision.system_note
+    }
+
+    async fn pre_compact(
+        &self,
+        session_id: &str,
+        message_count: usize,
+        used_tokens: usize,
+    ) -> crate::hooks::PreCompactOutcome {
+        let Some(decision) = self
+            .invoke(
+                HookPoint::PreCompact,
+                json!({
+                    "session_id": session_id,
+                    "message_count": message_count,
+                    "used_tokens": used_tokens,
+                }),
+            )
+            .await
+        else {
+            return crate::hooks::PreCompactOutcome::default();
+        };
+        crate::hooks::PreCompactOutcome {
+            block_reason: (decision.action == "block").then(|| {
+                decision
+                    .reason
+                    .unwrap_or_else(|| "blocked by host".to_string())
+            }),
+            custom_instructions: decision.system_note,
+        }
+    }
+
+    async fn post_compact(
+        &self,
+        session_id: &str,
+        messages_before: usize,
+        messages_after: usize,
+        summary: &str,
+    ) {
+        let _ = self
+            .invoke(
+                HookPoint::PostCompact,
+                json!({
+                    "session_id": session_id,
+                    "messages_before": messages_before,
+                    "messages_after": messages_after,
+                    "summary": summary,
+                }),
+            )
+            .await;
+    }
+
+    async fn on_stop(&self, session_id: &str, reason: &str) {
+        let _ = self
+            .invoke(
+                HookPoint::OnStop,
+                json!({
+                    "session_id": session_id,
+                    "reason": reason,
+                }),
+            )
+            .await;
+    }
+
+    async fn on_subagent_stop(
+        &self,
+        subagent_id: &str,
+        label: &str,
+        succeeded: bool,
+        summary: &str,
+    ) {
+        let _ = self
+            .invoke(
+                HookPoint::SubagentStop,
+                json!({
+                    "subagent_id": subagent_id,
+                    "label": label,
+                    "succeeded": succeeded,
+                    "summary": summary,
+                }),
+            )
+            .await;
+    }
 }
 
 struct QueuedTurn {

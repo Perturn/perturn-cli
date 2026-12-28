@@ -15,6 +15,7 @@ use perturn_protocol::{
     UiRequest, UiResponse,
 };
 use perturn_session::SessionSummary;
+use perturn_tools::{SandboxMode, detect_sandbox_backend};
 use ratatui::style::Color;
 use ratatui::text::Line;
 use tokio::sync::oneshot;
@@ -26,6 +27,7 @@ use crate::composer::{
     CompletionPopup, Composer, SLASH_COMMANDS, filter_ranked_models, scan_workspace_files,
 };
 use crate::diff_view::{RouterTurnMetric, format_router_dashboard};
+use crate::graphics::{GraphicsPreference, TerminalGraphicsProtocol};
 use crate::images::{
     AttachedImage, INLINE_PREVIEW_MAX_COLS, INLINE_PREVIEW_MAX_ROWS,
     render_inline_image_from_base64,
@@ -235,6 +237,7 @@ pub enum AppAction {
     AbortTurn,
     SwitchModel(String),
     SetEffort(Option<ReasoningEffort>),
+    SetSandbox(SandboxMode),
     RefreshModels,
     NewSession,
     ForkSession(Option<String>),
@@ -295,6 +298,9 @@ pub struct TuiApp {
     pub git_branch: Option<String>,
     pub turn_mode: TurnMode,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub sandbox_mode: SandboxMode,
+    pub graphics_protocol: TerminalGraphicsProtocol,
+    pub custom_statusline: Option<String>,
     pub theme: Theme,
     pub show_thinking: bool,
     pub expand_tools: bool,
@@ -350,6 +356,9 @@ impl TuiApp {
             git_branch,
             turn_mode: init.turn_mode,
             reasoning_effort: None,
+            sandbox_mode: SandboxMode::Off,
+            graphics_protocol: init.options.graphics_protocol,
+            custom_statusline: None,
             theme,
             show_thinking: init.options.show_thinking,
             expand_tools: init.options.expand_tools,
@@ -2237,6 +2246,66 @@ impl TuiApp {
                     );
                     vec![AppAction::SetEffort(Some(next))]
                 }
+            }
+            "/sandbox" => {
+                if let Some(&arg) = rest.first() {
+                    if let Ok(mode) = arg.parse::<SandboxMode>() {
+                        self.sandbox_mode = mode;
+                        let backend = detect_sandbox_backend(mode);
+                        self.push_notice(
+                            NotifyLevel::Info,
+                            format!("OS sandbox mode set to {mode} (backend: {backend})."),
+                        );
+                        vec![AppAction::SetSandbox(mode)]
+                    } else {
+                        self.push_notice(
+                            NotifyLevel::Warning,
+                            "Usage: /sandbox [off|read-only|workspace-write|workspace-offline]",
+                        );
+                        Vec::new()
+                    }
+                } else {
+                    let next = self.sandbox_mode.next();
+                    self.sandbox_mode = next;
+                    let backend = detect_sandbox_backend(next);
+                    self.push_notice(
+                        NotifyLevel::Info,
+                        format!("OS sandbox mode cycled to {next} (backend: {backend})."),
+                    );
+                    vec![AppAction::SetSandbox(next)]
+                }
+            }
+            "/graphics" => {
+                if let Some(&arg) = rest.first() {
+                    match arg.parse::<GraphicsPreference>() {
+                        Ok(pref) => {
+                            let resolved = pref.resolve();
+                            self.graphics_protocol = resolved;
+                            self.push_notice(
+                                NotifyLevel::Info,
+                                format!(
+                                    "Terminal graphics protocol set to {} (preference: {}).",
+                                    resolved.label(),
+                                    pref.label()
+                                ),
+                            );
+                        }
+                        Err(_) => {
+                            self.push_notice(
+                                NotifyLevel::Warning,
+                                "Usage: /graphics [auto|kitty|iterm2|sixel|half-block]",
+                            );
+                        }
+                    }
+                } else {
+                    let next = self.graphics_protocol.next();
+                    self.graphics_protocol = next;
+                    self.push_notice(
+                        NotifyLevel::Info,
+                        format!("Terminal graphics protocol cycled to {}.", next.label()),
+                    );
+                }
+                Vec::new()
             }
             "/fork" => {
                 let title = (!rest.is_empty()).then(|| rest.join(" "));

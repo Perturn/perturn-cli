@@ -69,6 +69,19 @@ pub fn render_inline_image_from_base64(
     Some(render_inline_image(&img, max_cols, max_rows, backdrop))
 }
 
+/// Encodes a base64 image payload into a native terminal graphics escape sequence (Kitty, iTerm2,
+/// or Sixel) for `protocol`, returning `None` for [`crate::graphics::TerminalGraphicsProtocol::HalfBlock`]
+/// or if decoding fails.
+pub fn encode_image_for_protocol(
+    data_base64: &str,
+    label: &str,
+    protocol: crate::graphics::TerminalGraphicsProtocol,
+    cols: u16,
+    rows: u16,
+) -> Option<String> {
+    crate::graphics::encode_native_from_base64(data_base64, label, protocol, cols, rows)
+}
+
 /// Renders `img` as truecolor Unicode upper-half-block (`▀`) terminal art where each character cell
 /// encodes 2 vertical pixels (`fg = top pixel`, `bg = bottom pixel`).
 /// Transparent pixels in SVGs/PNGs are alpha-blended onto `backdrop` (defaults to dark slate).
@@ -176,5 +189,71 @@ mod tests {
         assert_eq!(attached.media_type, "image/png");
         assert!(attached.preview_lines.len() >= 2);
         assert!(attached.preview_lines[0].to_string().contains('▀'));
+    }
+
+    #[test]
+    fn encodes_rasterized_svg_for_native_terminal_protocols() {
+        use crate::graphics::TerminalGraphicsProtocol;
+
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("badge.svg");
+        std::fs::write(
+            &path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+                <rect width="100" height="100" rx="16" fill="#2b66e0"/>
+                <circle cx="50" cy="50" r="28" fill="#22d3ee"/>
+            </svg>"##,
+        )
+        .expect("write svg");
+
+        let attached = load_and_resize_image(&path).expect("load svg");
+        let ContentBlock::Image { data_base64, .. } = &attached.block else {
+            panic!("expected ContentBlock::Image");
+        };
+
+        assert!(
+            encode_image_for_protocol(
+                data_base64,
+                &attached.label,
+                TerminalGraphicsProtocol::HalfBlock,
+                32,
+                10,
+            )
+            .is_none()
+        );
+
+        let kitty = encode_image_for_protocol(
+            data_base64,
+            &attached.label,
+            TerminalGraphicsProtocol::Kitty,
+            32,
+            10,
+        )
+        .expect("kitty sequence");
+        assert!(kitty.starts_with("\x1b_Ga=T,f=100,c=32,r=10,q=2,m="));
+        assert!(kitty.ends_with("\x1b\\"));
+
+        let iterm = encode_image_for_protocol(
+            data_base64,
+            &attached.label,
+            TerminalGraphicsProtocol::ITerm2,
+            32,
+            10,
+        )
+        .expect("iterm2 sequence");
+        assert!(iterm.starts_with("\x1b]1337;File=name="));
+        assert!(iterm.ends_with('\x07'));
+
+        let sixel = encode_image_for_protocol(
+            data_base64,
+            &attached.label,
+            TerminalGraphicsProtocol::Sixel,
+            32,
+            10,
+        )
+        .expect("sixel sequence");
+        assert!(sixel.starts_with("\x1bPq"));
+        assert!(sixel.ends_with("\x1b\\"));
+        assert!(sixel.contains('-'));
     }
 }
