@@ -1,0 +1,5 @@
+# Perturn code review rules for Perturn/perturn-cli.
+secrets:
+  test_paths:
+    - "**/tests/**"
+    - "**/*_test.rs"

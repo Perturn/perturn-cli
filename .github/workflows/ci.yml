@@ -1,9 +1,9 @@
 name: CI
 
+# Automatic PR/push CI now runs on Perturn CI (.perturn/ci.yml).
+# Kept as manual workflow_dispatch only for ad-hoc cross-OS verification.
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always

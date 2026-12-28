@@ -1,0 +1,23 @@
+# Perturn CI pipeline for Perturn/perturn-cli.
+# Dependencies pinned in Cargo.lock are prefetched by the runner before step 1,
+# so all checks run hermetically with --offline --locked.
+version: 1
+timeoutMinutes: 30
+on:
+  pull_request:
+    branches: [main]
+    drafts: false
+    markdown: false
+env:
+  CARGO_TERM_COLOR: "always"
+  RUSTFLAGS: "-D warnings"
+steps:
+  - name: format
+    run: cargo fmt --all -- --check
+    timeoutMinutes: 5
+  - name: clippy
+    run: cargo clippy --workspace --all-targets --offline --locked -- -D warnings
+    timeoutMinutes: 15
+  - name: test
+    run: cargo test --workspace --offline --locked
+    timeoutMinutes: 15
