@@ -1,0 +1,1029 @@
+//! Session runner wiring Perturn authentication, key rotation, fail-closed provider policy,
+//! `perturn-llm`, `perturn-tools`, `perturn-session`, and interactive/print/JSON UX.
+
+use std::env;
+use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Result, bail};
+use async_trait::async_trait;
+use perturn_auth::{
+    ApprovalPolicy, Config, OsSecretStore, PerturnPaths, RemoteRouter, build_http_client,
+    fetch_harness_policy, resolve_valid_credential,
+};
+use perturn_core::{
+    AgentSession, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT, PermissionRulesConfig, SessionOptions,
+    ToolApprovalOverride, create_isolated_worktree, diff_worktree, discover_models, run_rpc_stdio,
+};
+use perturn_llm::{AuthScheme, HttpLlmClient, LlmProvider, ProviderEndpoint, ProviderPolicy};
+use perturn_mcp::{McpManager, McpToolPolicy};
+use perturn_plugins::PluginManager;
+use perturn_protocol::{
+    AgentEvent, ApprovalDecision, TurnMode, UiRequest, UiResponse, WireProtocol,
+};
+use perturn_session::SqliteSessionStore;
+use perturn_tools::{BackgroundTaskManager, ToolRegistry, UiPromptHandler};
+use perturn_tui::{ThemeKind, TuiOptions, TuiUiBridge, run_tui};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::{CliTheme, RunMode};
+
+/// Parameters for launching an agent session from CLI flags.
+pub struct LaunchParams {
+    pub paths: PerturnPaths,
+    pub cwd: PathBuf,
+    pub config: Config,
+    pub provider_override: Option<String>,
+    pub model_override: Option<String>,
+    pub mode: RunMode,
+    pub theme: CliTheme,
+    pub turn_mode: TurnMode,
+    pub prompt: Option<String>,
+    pub resume_session: Option<Uuid>,
+    pub auto_approve: bool,
+    pub worktree: bool,
+    pub max_turns: Option<usize>,
+    pub max_budget_usd: Option<f64>,
+    pub output_schema: Option<PathBuf>,
+}
+
+struct ResolvedProvider {
+    provider: String,
+    wire: WireProtocol,
+    model: String,
+    endpoint: ProviderEndpoint,
+    policy: ProviderPolicy,
+}
+
+/// Interactive stdin/stderr handler for tool approvals and `ask_user` prompts.
+struct TerminalUiHandler;
+
+#[async_trait]
+impl UiPromptHandler for TerminalUiHandler {
+    async fn prompt(&self, request: UiRequest) -> Option<UiResponse> {
+        tokio::task::spawn_blocking(move || prompt_blocking(request))
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+fn prompt_blocking(request: UiRequest) -> Option<UiResponse> {
+    let mut stderr = io::stderr().lock();
+    let mut stdin = io::stdin().lock();
+    match request {
+        UiRequest::Approval {
+            request_id,
+            title,
+            summary,
+            risk,
+            command,
+            diff,
+            ..
+        } => {
+            let _ = writeln!(stderr, "\n[approval required | {risk:?}] {title}");
+            let _ = writeln!(stderr, "  {summary}");
+            if let Some(cmd) = command {
+                let _ = writeln!(stderr, "  $ {cmd}");
+            }
+            if let Some(d) = diff {
+                let _ = writeln!(stderr, "{}", d.unified_diff);
+            }
+            let _ = write!(stderr, "Allow? [a]llow once / [s]ession allow / [d]eny: ");
+            let _ = stderr.flush();
+            let mut line = String::new();
+            stdin.read_line(&mut line).ok()?;
+            let choice = line.trim().to_ascii_lowercase();
+            let decision = match choice.as_str() {
+                "a" | "y" | "yes" | "allow" => ApprovalDecision::AllowOnce,
+                "s" | "session" => ApprovalDecision::AllowSession,
+                _ => ApprovalDecision::Deny,
+            };
+            Some(UiResponse::Approval {
+                request_id,
+                decision,
+                feedback: None,
+            })
+        }
+        UiRequest::Select {
+            request_id,
+            title,
+            options,
+        } => {
+            let _ = writeln!(stderr, "\n[question] {title}");
+            for (i, opt) in options.iter().enumerate() {
+                let _ = writeln!(stderr, "  {}) {opt}", i + 1);
+            }
+            let _ = write!(stderr, "Choose number (or Enter to cancel): ");
+            let _ = stderr.flush();
+            let mut line = String::new();
+            stdin.read_line(&mut line).ok()?;
+            let selected_index = line
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .filter(|&i| i < options.len());
+            Some(UiResponse::Select {
+                request_id,
+                selected_index,
+            })
+        }
+        UiRequest::Input {
+            request_id,
+            title,
+            placeholder,
+        } => {
+            let _ = writeln!(stderr, "\n[question] {title}");
+            if let Some(ph) = placeholder {
+                let _ = writeln!(stderr, "  ({ph})");
+            }
+            let _ = write!(stderr, "> ");
+            let _ = stderr.flush();
+            let mut line = String::new();
+            stdin.read_line(&mut line).ok()?;
+            let val = line.trim().to_string();
+            Some(UiResponse::Input {
+                request_id,
+                value: (!val.is_empty()).then_some(val),
+            })
+        }
+        UiRequest::Notify { level, message } => {
+            let _ = writeln!(stderr, "[{level:?}] {message}");
+            None
+        }
+    }
+}
+
+async fn resolve_provider(
+    paths: &PerturnPaths,
+    config: &Config,
+    provider_override: Option<&str>,
+    model_override: Option<&str>,
+) -> Result<ResolvedProvider> {
+    let http = build_http_client()?;
+    let store = OsSecretStore;
+    let connected_remote = RemoteRouter::read_from_dir(&paths.router_home_dir);
+
+    // When connected to a Perturn team and no explicit --provider was passed, default to `perturn`.
+    let provider_name = match provider_override {
+        Some(p) => p.to_string(),
+        None if connected_remote.is_some() => "perturn".to_string(),
+        None => config.default_provider.clone(),
+    };
+
+    // Enforce fail-closed Perturn team provider policy whenever a machine is connected to a team.
+    let policy = if let Some(ref remote) = connected_remote {
+        let valid = resolve_valid_credential(&http, &paths.router_home_dir, &store, true).await;
+        let active_key = valid
+            .as_ref()
+            .map_or(remote.key.as_str(), |r| r.key.as_str());
+        let hp = fetch_harness_policy(&http, &remote.url, active_key).await;
+        if !hp.is_provider_allowed(&provider_name) {
+            bail!(
+                "provider '{provider_name}' is not allowed by your team's Perturn policy ({:?}); use `--provider perturn` or ask an admin to allow direct providers in Settings -> Perturn",
+                hp.source
+            );
+        }
+        if hp.allowed {
+            match hp.providers {
+                None => ProviderPolicy::AllowAll,
+                Some(mut list) => {
+                    list.push("perturn".to_string());
+                    ProviderPolicy::AllowList(list)
+                }
+            }
+        } else {
+            ProviderPolicy::AllowList(vec!["perturn".to_string()])
+        }
+    } else {
+        ProviderPolicy::AllowAll
+    };
+
+    if provider_name.eq_ignore_ascii_case("perturn") {
+        let valid = resolve_valid_credential(&http, &paths.router_home_dir, &store, true).await?;
+        let model = model_override.map_or_else(|| "auto".to_string(), str::to_string);
+        return Ok(ResolvedProvider {
+            provider: "perturn".to_string(),
+            wire: WireProtocol::OpenAiChat,
+            model,
+            endpoint: ProviderEndpoint {
+                base_url: format!("{}/v1", valid.url),
+                auth: AuthScheme::Bearer(valid.key),
+            },
+            policy,
+        });
+    }
+
+    let cfg = config.providers.get(&provider_name).ok_or_else(|| {
+        anyhow::anyhow!("unknown provider '{provider_name}' (check ~/.perturn/config.toml)")
+    })?;
+
+    let auth = match &cfg.api_key_env {
+        None => AuthScheme::None,
+        Some(var) => {
+            let key = env::var(var)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing API key for provider '{provider_name}': set environment variable {var}"
+                    )
+                })?;
+            match cfg.wire {
+                WireProtocol::AnthropicMessages => AuthScheme::AnthropicApiKey(key),
+                WireProtocol::GeminiNative => AuthScheme::GoogleApiKey(key),
+                WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses => AuthScheme::Bearer(key),
+            }
+        }
+    };
+
+    let model = model_override
+        .map(str::to_string)
+        .or_else(|| cfg.default_model.clone())
+        .unwrap_or_else(|| config.default_model.clone());
+
+    Ok(ResolvedProvider {
+        provider: provider_name,
+        wire: cfg.wire,
+        model,
+        endpoint: ProviderEndpoint {
+            base_url: cfg.base_url.clone(),
+            auth,
+        },
+        policy,
+    })
+}
+
+/// Filters `models` by case-insensitive whitespace-separated tokens matching anywhere in the slug.
+pub(crate) fn filter_models(models: &[String], query: Option<&str>) -> Vec<String> {
+    let tokens: Vec<String> = query
+        .map(|q| {
+            q.split_whitespace()
+                .map(str::to_ascii_lowercase)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if tokens.is_empty() {
+        return models.to_vec();
+    }
+    models
+        .iter()
+        .filter(|m| {
+            let lower = m.to_ascii_lowercase();
+            tokens.iter().all(|tok| lower.contains(tok))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Executes `perturn models [--filter <q>] [--json]` against the active resolved provider.
+pub async fn run_models_command(
+    paths: &PerturnPaths,
+    config: &Config,
+    provider_override: Option<&str>,
+    model_override: Option<&str>,
+    filter: Option<&str>,
+    json_mode: bool,
+) -> Result<()> {
+    let resolved = resolve_provider(paths, config, provider_override, model_override).await?;
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent(format!("perturn-cli/{}", env!("CARGO_PKG_VERSION")))
+        .build()?;
+    let client = HttpLlmClient::new(http, resolved.endpoint, resolved.policy);
+    let all_models = discover_models(&resolved.provider, &resolved.model, &client).await;
+    let total = all_models.len();
+    let filtered = filter_models(&all_models, filter);
+
+    if json_mode {
+        let payload = serde_json::json!({
+            "provider": resolved.provider,
+            "active": resolved.model,
+            "total": total,
+            "models": filtered,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!(
+            "Models for {} (active: {}, {}/{}):",
+            resolved.provider,
+            resolved.model,
+            filtered.len(),
+            total
+        );
+        for slug in &filtered {
+            if slug == &resolved.model {
+                println!("* {slug}");
+            } else {
+                println!("  {slug}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs the agent in print (`-p`), JSON (`--mode json`), or interactive streaming REPL mode.
+#[allow(clippy::too_many_lines)]
+pub async fn run_agent(params: LaunchParams) -> Result<()> {
+    // Optional git worktree isolation (`--worktree`): run edits in an isolated branch checkout.
+    let worktree_handle = if params.worktree {
+        match create_isolated_worktree(&params.cwd, "session") {
+            Ok(wt) => {
+                eprintln!(
+                    "isolated git worktree created at {} (branch: {})",
+                    wt.path.display(),
+                    wt.branch
+                );
+                Some(wt)
+            }
+            Err(e) => bail!("failed to create --worktree sandbox: {e}"),
+        }
+    } else {
+        None
+    };
+    let effective_cwd = worktree_handle
+        .as_ref()
+        .map_or_else(|| params.cwd.clone(), |wt| wt.path.clone());
+
+    let resolved = resolve_provider(
+        &params.paths,
+        &params.config,
+        params.provider_override.as_deref(),
+        params.model_override.as_deref(),
+    )
+    .await?;
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .user_agent(format!("perturn-cli/{}", env!("CARGO_PKG_VERSION")))
+        .build()?;
+
+    let llm: Arc<dyn LlmProvider> =
+        Arc::new(HttpLlmClient::new(http, resolved.endpoint, resolved.policy));
+    let tools = Arc::new(ToolRegistry::with_builtins());
+    let bg_tasks = Arc::new(BackgroundTaskManager::new());
+    tools.register_background_tasks(Arc::clone(&bg_tasks));
+
+    // Load plugins (native plugin.toml + Claude Code compat) gated by WorkspaceTrustStore & SHA-256 pins.
+    let mut plugin_mgr = PluginManager::load(params.paths.home_dir.clone(), effective_cwd.clone());
+    let (rpc_plugin_tools, plugin_errs) = plugin_mgr.start_rpc_plugins().await;
+    for tool in rpc_plugin_tools {
+        tools.register(tool);
+    }
+    for err in &plugin_errs {
+        tracing::warn!(%err, "plugin startup warning");
+    }
+    let plugin_hooks = plugin_mgr.hooks();
+    let plugin_prompt_extra = {
+        let s = plugin_mgr.prompt_rules_section();
+        (!s.trim().is_empty()).then_some(s)
+    };
+    let plugins = Arc::new(std::sync::Mutex::new(plugin_mgr));
+
+    // Load Perturn MCP Proxy (when logged in) + trusted global/project MCP servers with live auth,
+    // SHA-256 tool pinning, per-tool approval policies, and lazy `more_tools` activation.
+    let mcp = Arc::new(McpManager::new(
+        params.paths.clone(),
+        &effective_cwd,
+        Arc::clone(&tools),
+    ));
+    let mcp_report = mcp.reload_all().await;
+    for drifted in &mcp_report.drifted_tools {
+        tracing::warn!(tool = %drifted, "skipped MCP tool with drifted SHA-256 pin");
+    }
+
+    let store = Arc::new(SqliteSessionStore::open(&params.paths.sessions_db())?);
+
+    let is_rpc = params.mode == RunMode::Rpc;
+    let headless = params.prompt.is_some() || matches!(params.mode, RunMode::Print | RunMode::Json);
+    let use_tui = !headless
+        && !is_rpc
+        && params.mode == RunMode::Tui
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal();
+
+    let approval_policy = if params.auto_approve {
+        ApprovalPolicy::FullAuto
+    } else {
+        params.config.approval_policy
+    };
+    let (ui_handler, tui_ui_rx): (
+        Option<Arc<dyn UiPromptHandler>>,
+        Option<mpsc::UnboundedReceiver<perturn_tui::IncomingUiPrompt>>,
+    ) = if headless || is_rpc {
+        (None, None)
+    } else if use_tui {
+        let (bridge, rx) = TuiUiBridge::channel();
+        (Some(Arc::new(bridge)), Some(rx))
+    } else {
+        (Some(Arc::new(TerminalUiHandler)), None)
+    };
+
+    let schema_note = if let Some(schema_path) = &params.output_schema {
+        let raw_schema = std::fs::read_to_string(schema_path)
+            .map_err(|e| anyhow::anyhow!("read --output-schema {}: {e}", schema_path.display()))?;
+        Some(format!(
+            "CRITICAL OUTPUT REQUIREMENT: Your final response MUST be strictly valid JSON matching this JSON Schema (no markdown fences, no commentary):\n{raw_schema}"
+        ))
+    } else {
+        None
+    };
+
+    let max_steps = params.max_turns.unwrap_or(params.config.max_steps_per_turn);
+
+    let mut session = AgentSession::open(
+        SessionOptions {
+            workspace: effective_cwd,
+            home_dir: Some(params.paths.home_dir.clone()),
+            provider: resolved.provider.clone(),
+            wire: resolved.wire,
+            model: resolved.model.clone(),
+            approval_policy,
+            max_steps_per_turn: max_steps,
+            headless,
+            system_prompt_extra: schema_note,
+            ui_handler,
+            session_id: params.resume_session,
+            enable_subagents: true,
+            auto_compact_threshold_pct: DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+            subagent_meta: None,
+        },
+        llm,
+        tools,
+        Arc::clone(&store),
+    )?;
+    for hook in plugin_hooks {
+        session.hooks().register(hook);
+    }
+    session.set_plugin_prompt_extra(plugin_prompt_extra);
+    session.set_permission_rules(PermissionRulesConfig {
+        allow: params.config.permissions.allow.clone(),
+        ask: params.config.permissions.ask.clone(),
+        deny: params.config.permissions.deny.clone(),
+    });
+    let mcp_policy_fn = mcp.policy_resolver();
+    session.set_approval_override(Arc::new(move |tool_name| {
+        mcp_policy_fn(tool_name).map(|pol| match pol {
+            McpToolPolicy::Allow => ToolApprovalOverride::Allow,
+            McpToolPolicy::Ask => ToolApprovalOverride::Ask,
+            McpToolPolicy::Deny => ToolApprovalOverride::Deny,
+        })
+    }));
+
+    let run_res = if let Some(prompt) = params.prompt {
+        run_one_shot(
+            &mut session,
+            &prompt,
+            params.turn_mode,
+            params.mode,
+            params.max_budget_usd,
+        )
+        .await
+    } else if is_rpc {
+        run_rpc_stdio(session).await.map_err(Into::into)
+    } else if let Some(ui_rx) = tui_ui_rx {
+        let theme = match params.theme {
+            CliTheme::Dark => ThemeKind::Dark,
+            CliTheme::Light => ThemeKind::Light,
+        };
+        run_tui(
+            session,
+            store,
+            Arc::clone(&mcp),
+            Arc::clone(&plugins),
+            Arc::clone(&bg_tasks),
+            ui_rx,
+            params.turn_mode,
+            TuiOptions {
+                theme,
+                ..TuiOptions::default()
+            },
+        )
+        .await
+        .map_err(Into::into)
+    } else {
+        run_repl(
+            &mut session,
+            &store,
+            &resolved.provider,
+            &resolved.model,
+            params.turn_mode,
+            params.mode == RunMode::Json,
+        )
+        .await
+    };
+
+    bg_tasks.kill_all();
+    if let Some(wt) = worktree_handle {
+        if let Ok(diff) = diff_worktree(&wt)
+            && !diff.trim().is_empty()
+        {
+            eprintln!(
+                "\n[worktree] Changes preserved in {} (branch {}). Inspect with `git -C {} diff` or merge branch `{}`.",
+                wt.path.display(),
+                wt.branch,
+                wt.path.display(),
+                wt.branch
+            );
+        } else {
+            eprintln!(
+                "\n[worktree] No uncommitted changes; worktree path: {} (branch {}).",
+                wt.path.display(),
+                wt.branch
+            );
+        }
+    }
+    run_res
+}
+
+struct OneShotSummary {
+    budget_exceeded: bool,
+    resolved_model: Option<String>,
+    cost_usd: Option<f64>,
+    turns: usize,
+}
+
+const fn ndjson_event_type(ev: &AgentEvent) -> &'static str {
+    match ev {
+        AgentEvent::TurnStarted { .. } => "turn.started",
+        AgentEvent::MessageDelta { .. } => "message.delta",
+        AgentEvent::ThinkingDelta { .. } => "thinking.delta",
+        AgentEvent::ToolStarted { .. } => "tool.started",
+        AgentEvent::ToolProgress { .. } => "tool.progress",
+        AgentEvent::ToolFinished { .. } => "tool.finished",
+        AgentEvent::UiRequest { .. } => "ui.request",
+        AgentEvent::AttentionChanged { .. } => "attention.changed",
+        AgentEvent::ContextUsage { .. } => "context.usage",
+        AgentEvent::ModelResolved { .. } => "model.resolved",
+        AgentEvent::CompactionFinished { .. } => "compaction.finished",
+        AgentEvent::SubagentProgress { .. } => "subagent.progress",
+        AgentEvent::TurnSettled { .. } => "turn.settled",
+        AgentEvent::Error { .. } => "error",
+    }
+}
+
+/// Formats one [`AgentEvent`] as a single canonical NDJSON line with dot-separated `"type"`.
+pub(crate) fn format_ndjson_event(ev: &AgentEvent) -> Option<String> {
+    let mut val = serde_json::to_value(ev).ok()?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "type".to_string(),
+            serde_json::Value::String(ndjson_event_type(ev).to_string()),
+        );
+    }
+    serde_json::to_string(&val).ok()
+}
+
+/// Formats the final `run.completed` NDJSON summary line for headless `--mode json` runs.
+pub(crate) fn format_run_completed_ndjson(
+    session_id: Uuid,
+    provider: &str,
+    model: &str,
+    resolved_model: Option<&str>,
+    cost_usd: Option<f64>,
+    turns: usize,
+) -> Option<String> {
+    serde_json::to_string(&serde_json::json!({
+        "type": "run.completed",
+        "session_id": session_id.to_string(),
+        "provider": provider,
+        "model": model,
+        "resolved_model": resolved_model,
+        "cost_usd": cost_usd,
+        "turns": turns,
+    }))
+    .ok()
+}
+
+fn write_ndjson_line(line: &str) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+async fn run_one_shot(
+    session: &mut AgentSession,
+    prompt: &str,
+    turn_mode: TurnMode,
+    run_mode: RunMode,
+    max_budget_usd: Option<f64>,
+) -> Result<()> {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let json_mode = run_mode == RunMode::Json;
+    let cancel = CancellationToken::new();
+    let budget_cancel = cancel.clone();
+    let printer = tokio::spawn(async move {
+        let mut spend = 0.0f64;
+        let mut has_cost = false;
+        let mut budget_exceeded = false;
+        let mut printed_text = false;
+        let mut resolved_model: Option<String> = None;
+        let mut turns = 0usize;
+        while let Some(ev) = rx.recv().await {
+            match &ev {
+                AgentEvent::ModelResolved { model, .. } if !model.is_empty() => {
+                    resolved_model = Some(model.clone());
+                }
+                AgentEvent::TurnSettled { usage, .. } => {
+                    turns += 1;
+                    if let Some(c) = usage.cost_usd {
+                        spend += c;
+                        has_cost = true;
+                        if let Some(cap) = max_budget_usd
+                            && spend > cap
+                        {
+                            budget_exceeded = true;
+                            budget_cancel.cancel();
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if json_mode {
+                if let Some(line) = format_ndjson_event(&ev) {
+                    write_ndjson_line(&line);
+                }
+            } else {
+                render_single_text_event(ev, &mut printed_text);
+            }
+        }
+        OneShotSummary {
+            budget_exceeded,
+            resolved_model,
+            cost_usd: has_cost.then_some(spend),
+            turns,
+        }
+    });
+
+    let ctrl_c_cancel = cancel.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            ctrl_c_cancel.cancel();
+        }
+    });
+
+    let res = session.run_turn(prompt, turn_mode, cancel, &tx).await;
+    drop(tx);
+    let summary = printer.await.unwrap_or(OneShotSummary {
+        budget_exceeded: false,
+        resolved_model: None,
+        cost_usd: None,
+        turns: 0,
+    });
+    if json_mode
+        && let Some(line) = format_run_completed_ndjson(
+            session.session_id(),
+            session.provider(),
+            session.model(),
+            summary.resolved_model.as_deref(),
+            summary.cost_usd,
+            summary.turns,
+        )
+    {
+        write_ndjson_line(&line);
+    }
+    if summary.budget_exceeded {
+        bail!(
+            "aborted: exceeded --max-budget-usd (${:.4})",
+            max_budget_usd.unwrap_or(0.0)
+        );
+    }
+    res?;
+    Ok(())
+}
+
+async fn run_repl(
+    session: &mut AgentSession,
+    store: &Arc<SqliteSessionStore>,
+    provider: &str,
+    model: &str,
+    mut turn_mode: TurnMode,
+    json_mode: bool,
+) -> Result<()> {
+    eprintln!(
+        "Perturn v{} | {provider}/{model} | session {} | /help for commands",
+        env!("CARGO_PKG_VERSION"),
+        session.session_id()
+    );
+
+    loop {
+        let mode_badge = match &turn_mode {
+            TurnMode::Agent => "agent",
+            TurnMode::Ask => "ask",
+            TurnMode::Plan => "plan",
+            TurnMode::Edit { .. } => "edit",
+        };
+        eprint!("\nperturn[{mode_badge}]> ");
+        let _ = io::stderr().flush();
+
+        let line = tokio::task::spawn_blocking(|| {
+            let mut s = String::new();
+            match io::stdin().lock().read_line(&mut s) {
+                Ok(0) | Err(_) => None,
+                Ok(_) => Some(s),
+            }
+        })
+        .await?;
+
+        let Some(raw) = line else {
+            break;
+        };
+        let input = raw.trim();
+        if input.is_empty() {
+            continue;
+        }
+        if matches!(input, "/exit" | "/quit") {
+            break;
+        }
+        if input == "/help" {
+            eprintln!("Commands:");
+            eprintln!("  /mode agent              Full agent mode (reads, writes, shell)");
+            eprintln!("  /mode ask                Read-only exploration mode");
+            eprintln!("  /mode edit <f1> [f2...]  Scoped edit mode limited to named files");
+            eprintln!("  /sessions                List recent sessions in ~/.perturn/sessions.db");
+            eprintln!("  /exit, /quit             Leave the session");
+            continue;
+        }
+        if input == "/sessions" {
+            for s in store.list_sessions(None, 15)? {
+                eprintln!("  {}  [{}]  {}", s.id, s.model, s.title);
+            }
+            continue;
+        }
+        if let Some(rest) = input.strip_prefix("/mode") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            match parts.first().copied() {
+                Some("agent") => {
+                    turn_mode = TurnMode::Agent;
+                    eprintln!("switched to agent mode");
+                }
+                Some("ask") => {
+                    turn_mode = TurnMode::Ask;
+                    eprintln!("switched to ask (read-only) mode");
+                }
+                Some("edit") => {
+                    let files: Vec<String> = parts[1..].iter().map(|s| (*s).to_string()).collect();
+                    turn_mode = TurnMode::Edit {
+                        allowed_files: files,
+                    };
+                    eprintln!("switched to edit mode");
+                }
+                _ => eprintln!("usage: /mode agent | ask | edit <file1> [file2...]"),
+            }
+            continue;
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let printer = tokio::spawn(async move {
+            render_events(&mut rx, json_mode).await;
+        });
+
+        let cancel = CancellationToken::new();
+        let turn_res = session
+            .run_turn(input, turn_mode.clone(), cancel, &tx)
+            .await;
+        drop(tx);
+        let _ = printer.await;
+        if let Err(err) = turn_res {
+            eprintln!("\nerror: {err}");
+        }
+    }
+
+    Ok(())
+}
+
+async fn render_events(rx: &mut mpsc::UnboundedReceiver<AgentEvent>, json_mode: bool) {
+    let mut printed_text = false;
+    while let Some(ev) = rx.recv().await {
+        if json_mode {
+            if let Some(line) = format_ndjson_event(&ev) {
+                write_ndjson_line(&line);
+            }
+            continue;
+        }
+        render_single_text_event(ev, &mut printed_text);
+    }
+}
+
+fn render_single_text_event(ev: AgentEvent, printed_text: &mut bool) {
+    match ev {
+        AgentEvent::MessageDelta { text, .. } => {
+            print!("{text}");
+            let _ = io::stdout().flush();
+            *printed_text = true;
+        }
+        AgentEvent::ToolStarted { summary, .. } => {
+            if *printed_text {
+                println!();
+                *printed_text = false;
+            }
+            eprintln!("-> {summary}");
+        }
+        AgentEvent::ToolFinished {
+            name,
+            is_error,
+            duration_ms,
+            diff,
+            ..
+        } => {
+            let status = if is_error { "error" } else { "ok" };
+            eprintln!("<- {name} ({status}, {duration_ms}ms)");
+            if let Some(d) = diff {
+                eprintln!("   {} (+{} -{})", d.path, d.added_lines, d.removed_lines);
+            }
+        }
+        AgentEvent::TurnSettled { usage, aborted, .. } => {
+            if *printed_text {
+                println!();
+                *printed_text = false;
+            }
+            if aborted {
+                eprintln!("[aborted]");
+            } else if usage.input_tokens > 0 || usage.output_tokens > 0 {
+                eprintln!(
+                    "[tokens: in={} out={} cache_read={}]",
+                    usage.input_tokens, usage.output_tokens, usage.cache_read_tokens
+                );
+            }
+        }
+        AgentEvent::CompactionFinished {
+            messages_before,
+            messages_after,
+            bytes_saved,
+            ..
+        } => {
+            eprintln!(
+                "[compacted history: {messages_before} -> {messages_after} messages, saved {bytes_saved} B]"
+            );
+        }
+        AgentEvent::SubagentProgress {
+            label,
+            status,
+            detail,
+            ..
+        } => {
+            eprintln!("[subagent {label} | {status:?}] {detail}");
+        }
+        AgentEvent::Error { message, .. } => {
+            eprintln!("\n[error] {message}");
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use perturn_protocol::TokenUsage;
+    use serde_json::Value;
+
+    #[test]
+    fn filters_models_case_insensitively_across_multiple_tokens() {
+        let catalog = vec![
+            "auto".to_string(),
+            "anthropic/claude-sonnet-4".to_string(),
+            "anthropic/claude-opus-4".to_string(),
+            "openai/gpt-5".to_string(),
+            "google/gemini-2.5-pro".to_string(),
+        ];
+        assert_eq!(filter_models(&catalog, None).len(), 5);
+        assert_eq!(filter_models(&catalog, Some("   ")).len(), 5);
+        assert_eq!(
+            filter_models(&catalog, Some("CLAUDE")),
+            vec![
+                "anthropic/claude-sonnet-4".to_string(),
+                "anthropic/claude-opus-4".to_string()
+            ]
+        );
+        assert_eq!(
+            filter_models(&catalog, Some("claude opus")),
+            vec!["anthropic/claude-opus-4".to_string()]
+        );
+        assert_eq!(filter_models(&catalog, Some("llama 70b")).len(), 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn serializes_all_streaming_ndjson_events_and_run_completed_summary() {
+        let events = vec![
+            (
+                "turn.started",
+                AgentEvent::TurnStarted {
+                    turn_id: "t1".to_string(),
+                    mode: TurnMode::Agent,
+                },
+            ),
+            (
+                "message.delta",
+                AgentEvent::MessageDelta {
+                    turn_id: "t1".to_string(),
+                    text: "hello".to_string(),
+                },
+            ),
+            (
+                "thinking.delta",
+                AgentEvent::ThinkingDelta {
+                    turn_id: "t1".to_string(),
+                    text: "hmm".to_string(),
+                },
+            ),
+            (
+                "tool.started",
+                AgentEvent::ToolStarted {
+                    turn_id: "t1".to_string(),
+                    tool_use_id: "call_1".to_string(),
+                    name: "read".to_string(),
+                    summary: "read Cargo.toml".to_string(),
+                },
+            ),
+            (
+                "tool.progress",
+                AgentEvent::ToolProgress {
+                    turn_id: "t1".to_string(),
+                    tool_use_id: "call_1".to_string(),
+                    chunk: "ok".to_string(),
+                },
+            ),
+            (
+                "tool.finished",
+                AgentEvent::ToolFinished {
+                    turn_id: "t1".to_string(),
+                    tool_use_id: "call_1".to_string(),
+                    name: "read".to_string(),
+                    is_error: false,
+                    duration_ms: 12,
+                    diff: None,
+                    overflow_path: None,
+                    images: Vec::new(),
+                },
+            ),
+            (
+                "model.resolved",
+                AgentEvent::ModelResolved {
+                    model: "anthropic/claude-sonnet-4".to_string(),
+                    tier: Some("high".to_string()),
+                    cost_usd: Some(0.0042),
+                },
+            ),
+            (
+                "context.usage",
+                AgentEvent::ContextUsage {
+                    used_tokens: 1200,
+                    window_tokens: 200_000,
+                },
+            ),
+            (
+                "turn.settled",
+                AgentEvent::TurnSettled {
+                    turn_id: "t1".to_string(),
+                    usage: TokenUsage {
+                        input_tokens: 100,
+                        output_tokens: 25,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                        cost_usd: Some(0.0042),
+                    },
+                    aborted: false,
+                },
+            ),
+            (
+                "error",
+                AgentEvent::Error {
+                    message: "boom".to_string(),
+                    retryable: false,
+                },
+            ),
+        ];
+
+        for (expected_type, ev) in events {
+            let line = format_ndjson_event(&ev).expect("serialize ndjson");
+            assert!(!line.contains('\n'), "NDJSON line must not contain newline");
+            let parsed: Value = serde_json::from_str(&line).expect("valid json");
+            assert_eq!(parsed["type"], expected_type);
+        }
+
+        let sid = Uuid::nil();
+        let completed_line = format_run_completed_ndjson(
+            sid,
+            "perturn",
+            "auto",
+            Some("anthropic/claude-sonnet-4"),
+            Some(0.0042),
+            1,
+        )
+        .expect("serialize run.completed");
+        assert!(!completed_line.contains('\n'));
+        let summary: Value = serde_json::from_str(&completed_line).expect("valid json");
+        assert_eq!(summary["type"], "run.completed");
+        assert_eq!(summary["session_id"], sid.to_string());
+        assert_eq!(summary["provider"], "perturn");
+        assert_eq!(summary["model"], "auto");
+        assert_eq!(summary["resolved_model"], "anthropic/claude-sonnet-4");
+        assert_eq!(summary["cost_usd"], 0.0042);
+        assert_eq!(summary["turns"], 1);
+    }
+}

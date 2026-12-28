@@ -1,0 +1,22 @@
+[package]
+name = "perturn-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "SQLite-backed session tree, pagination, compaction checkpoints, and subagent registry"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+perturn-protocol.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

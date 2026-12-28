@@ -1,0 +1,28 @@
+[package]
+name = "perturn-plugins"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Perturn plugin runtime: declarative plugin.toml, Claude Code compat, SHA-256 pinning, scrubbed-env command hooks, JSON-RPC 2.0 plugins, and official plugin packs"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+globset.workspace = true
+perturn-auth.workspace = true
+perturn-core.workspace = true
+perturn-mcp.workspace = true
+perturn-protocol.workspace = true
+perturn-tools.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true

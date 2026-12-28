@@ -1,0 +1,21 @@
+[package]
+name = "perturn-llm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Canonical LLM streaming adapters (OpenAI Chat, Anthropic Messages, OpenAI Responses, Gemini) and provider policy middleware"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+futures-util.workspace = true
+perturn-protocol.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

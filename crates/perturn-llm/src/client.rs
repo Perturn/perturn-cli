@@ -1,0 +1,802 @@
+//! Unified HTTP streaming LLM client with provider policy enforcement, dynamic header
+//! middleware, OpenRouter attribution, and retry/backoff on transient upstream errors.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures_util::StreamExt as _;
+use perturn_protocol::WireProtocol;
+use reqwest::Client;
+use tokio::sync::mpsc;
+
+use crate::anthropic::{ANTHROPIC_VERSION, AnthropicStreamDecoder};
+use crate::gemini::GeminiStreamDecoder;
+use crate::openai_chat::OpenAiChatStreamDecoder;
+use crate::openai_responses::OpenAiResponsesStreamDecoder;
+use crate::sse::{SseEvent, SseParser};
+use crate::{LlmError, LlmProvider, LlmRequest, ProviderPolicy, StreamEvent};
+
+/// How authentication is sent on the wire for an endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthScheme {
+    Bearer(String),
+    AnthropicApiKey(String),
+    GoogleApiKey(String),
+    None,
+}
+
+/// Resolved provider target for one LLM call.
+#[derive(Debug, Clone)]
+pub struct ProviderEndpoint {
+    pub base_url: String,
+    pub auth: AuthScheme,
+}
+
+/// Production HTTP streaming client implementing [`LlmProvider`].
+#[derive(Debug, Clone)]
+pub struct HttpLlmClient {
+    http: Client,
+    endpoint: ProviderEndpoint,
+    policy: ProviderPolicy,
+    max_retries: usize,
+}
+
+impl HttpLlmClient {
+    pub fn new(http: Client, endpoint: ProviderEndpoint, policy: ProviderPolicy) -> Self {
+        Self {
+            http,
+            endpoint,
+            policy,
+            max_retries: 3,
+        }
+    }
+
+    #[must_use]
+    pub fn with_max_retries(mut self, max_retries: usize) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+
+    fn target_url(&self, req: &LlmRequest) -> String {
+        let base = self.endpoint.base_url.trim_end_matches('/');
+        match req.wire {
+            WireProtocol::OpenAiChat => format!("{base}/chat/completions"),
+            WireProtocol::AnthropicMessages => {
+                if base.ends_with("/v1") {
+                    format!("{base}/messages")
+                } else {
+                    format!("{base}/v1/messages")
+                }
+            }
+            WireProtocol::OpenAiResponses => format!("{base}/responses"),
+            WireProtocol::GeminiNative => {
+                format!(
+                    "{base}/v1beta/models/{}:streamGenerateContent?alt=sse",
+                    req.model
+                )
+            }
+        }
+    }
+
+    fn request_body(req: &LlmRequest) -> serde_json::Value {
+        match req.wire {
+            WireProtocol::OpenAiChat => crate::openai_chat::build_request_body(req),
+            WireProtocol::AnthropicMessages => crate::anthropic::build_request_body(req),
+            WireProtocol::OpenAiResponses => crate::openai_responses::build_request_body(req),
+            WireProtocol::GeminiNative => crate::gemini::build_request_body(req),
+        }
+    }
+
+    async fn send_with_retries(&self, req: &LlmRequest) -> Result<reqwest::Response, LlmError> {
+        let url = self.target_url(req);
+        let body = Self::request_body(req);
+
+        for attempt in 0..=self.max_retries {
+            let mut builder = self
+                .http
+                .post(&url)
+                .header("accept", "text/event-stream")
+                .header("content-type", "application/json")
+                .json(&body);
+
+            builder = match &self.endpoint.auth {
+                AuthScheme::Bearer(key) => builder.bearer_auth(key),
+                AuthScheme::AnthropicApiKey(key) => builder.header("x-api-key", key),
+                AuthScheme::GoogleApiKey(key) => builder.header("x-goog-api-key", key),
+                AuthScheme::None => builder,
+            };
+
+            if req.wire == WireProtocol::AnthropicMessages {
+                builder = builder.header("anthropic-version", ANTHROPIC_VERSION);
+            }
+
+            // Single canonical Perturn attribution when calling OpenRouter directly.
+            if self.endpoint.base_url.contains("openrouter.ai") {
+                builder = builder
+                    .header("HTTP-Referer", "https://perturn.ai")
+                    .header("X-Title", "Perturn");
+            }
+
+            for (k, v) in &req.extra_headers {
+                builder = builder.header(k.as_str(), v.as_str());
+            }
+
+            match builder.send().await {
+                Ok(res) if res.status().is_success() => return Ok(res),
+                Ok(res) => {
+                    let status = res.status().as_u16();
+                    let retryable = matches!(status, 429 | 500 | 502 | 503 | 504 | 529);
+                    let msg = res.text().await.unwrap_or_default();
+                    let trimmed = msg.trim();
+                    let summary = if trimmed.len() > 300 {
+                        format!("{}...", &trimmed[..297])
+                    } else if trimmed.is_empty() {
+                        format!("HTTP {status}")
+                    } else {
+                        trimmed.to_string()
+                    };
+                    if retryable && attempt < self.max_retries {
+                        let backoff_ms = 500u64 * (1u64 << attempt.min(4));
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        continue;
+                    }
+                    return Err(LlmError::HttpStatus {
+                        status,
+                        message: summary,
+                        retryable,
+                    });
+                }
+                Err(err) => {
+                    if attempt < self.max_retries {
+                        let backoff_ms = 500u64 * (1u64 << attempt.min(4));
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        continue;
+                    }
+                    return Err(LlmError::Transport(err.to_string()));
+                }
+            }
+        }
+
+        Err(LlmError::Transport("exhausted retry attempts".to_string()))
+    }
+}
+
+enum WireDecoder {
+    OpenAiChat(OpenAiChatStreamDecoder),
+    Anthropic(AnthropicStreamDecoder),
+    OpenAiResponses(OpenAiResponsesStreamDecoder),
+    Gemini(GeminiStreamDecoder),
+}
+
+impl WireDecoder {
+    fn new(wire: WireProtocol) -> Self {
+        match wire {
+            WireProtocol::OpenAiChat => Self::OpenAiChat(OpenAiChatStreamDecoder::default()),
+            WireProtocol::AnthropicMessages => Self::Anthropic(AnthropicStreamDecoder::default()),
+            WireProtocol::OpenAiResponses => {
+                Self::OpenAiResponses(OpenAiResponsesStreamDecoder::default())
+            }
+            WireProtocol::GeminiNative => Self::Gemini(GeminiStreamDecoder::default()),
+        }
+    }
+
+    fn decode(&mut self, sse: &SseEvent) -> Result<Vec<StreamEvent>, LlmError> {
+        match self {
+            Self::OpenAiChat(d) => d.decode(sse),
+            Self::Anthropic(d) => d.decode(sse),
+            Self::OpenAiResponses(d) => d.decode(sse),
+            Self::Gemini(d) => d.decode(sse),
+        }
+    }
+
+    fn finish(&mut self) -> Vec<StreamEvent> {
+        match self {
+            Self::OpenAiChat(d) => d.finish(),
+            Self::Anthropic(d) => d.finish(),
+            Self::OpenAiResponses(d) => d.finish(),
+            Self::Gemini(d) => d.finish(),
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for HttpLlmClient {
+    async fn stream(
+        &self,
+        req: &LlmRequest,
+    ) -> Result<mpsc::Receiver<Result<StreamEvent, LlmError>>, LlmError> {
+        if !self.policy.is_allowed(&req.provider) {
+            return Err(LlmError::ProviderDisallowed {
+                provider: req.provider.clone(),
+            });
+        }
+
+        let response = self.send_with_retries(req).await?;
+        let header_meta = extract_router_headers(response.headers());
+        let wire = req.wire;
+        let perturn_decision_probe = if req.provider.eq_ignore_ascii_case("perturn") {
+            req.extra_headers.get("X-Omp-Session").cloned().map(|sid| {
+                (
+                    self.http.clone(),
+                    self.endpoint.base_url.clone(),
+                    self.endpoint.auth.clone(),
+                    sid,
+                )
+            })
+        } else {
+            None
+        };
+        let (tx, rx) = mpsc::channel(64);
+
+        tokio::spawn(async move {
+            if let Some(meta) = header_meta
+                && tx.send(Ok(meta)).await.is_err()
+            {
+                return;
+            }
+            let mut parser = SseParser::new();
+            let mut decoder = WireDecoder::new(wire);
+            let mut bytes_stream = response.bytes_stream();
+            let mut pending_done: Option<StreamEvent> = None;
+
+            while let Some(item) = bytes_stream.next().await {
+                match item {
+                    Ok(chunk) => {
+                        for sse in parser.push(&chunk) {
+                            match decoder.decode(&sse) {
+                                Ok(events) => {
+                                    for ev in events {
+                                        if matches!(ev, StreamEvent::Done { .. }) {
+                                            pending_done = Some(ev);
+                                            continue;
+                                        }
+                                        if tx.send(Ok(ev)).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(Err(err)).await;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(LlmError::Transport(err.to_string()))).await;
+                        return;
+                    }
+                }
+            }
+
+            for sse in parser.finish() {
+                match decoder.decode(&sse) {
+                    Ok(events) => {
+                        for ev in events {
+                            if matches!(ev, StreamEvent::Done { .. }) {
+                                pending_done = Some(ev);
+                                continue;
+                            }
+                            if tx.send(Ok(ev)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err)).await;
+                        return;
+                    }
+                }
+            }
+
+            if let Some((http, base_url, auth, session_id)) = perturn_decision_probe
+                && let Some(meta) =
+                    fetch_perturn_router_decision(&http, &base_url, &auth, &session_id).await
+                && tx.send(Ok(meta)).await.is_err()
+            {
+                return;
+            }
+
+            if let Some(done) = pending_done {
+                let _ = tx.send(Ok(done)).await;
+            } else {
+                for ev in decoder.finish() {
+                    if tx.send(Ok(ev)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+
+        Ok(rx)
+    }
+
+    async fn list_models(&self) -> Vec<String> {
+        let base = self.endpoint.base_url.trim_end_matches('/');
+        let is_gemini = base.contains("generativelanguage.googleapis.com");
+        let models_url = if is_gemini {
+            format!("{base}/v1beta/models")
+        } else if base.ends_with("/v1") {
+            format!("{base}/models")
+        } else {
+            format!("{base}/v1/models")
+        };
+
+        let catalog_url = if !is_gemini && matches!(self.endpoint.auth, AuthScheme::Bearer(_)) {
+            if base.ends_with("/v1") {
+                Some(format!("{base}/router/catalog"))
+            } else {
+                Some(format!("{base}/v1/router/catalog"))
+            }
+        } else {
+            None
+        };
+
+        let apply_auth = |req: reqwest::RequestBuilder| -> reqwest::RequestBuilder {
+            match &self.endpoint.auth {
+                AuthScheme::Bearer(key) => req.bearer_auth(key),
+                AuthScheme::AnthropicApiKey(key) => req
+                    .header("x-api-key", key)
+                    .header("anthropic-version", ANTHROPIC_VERSION),
+                AuthScheme::GoogleApiKey(key) => req.header("x-goog-api-key", key),
+                AuthScheme::None => req,
+            }
+        };
+
+        // Include `x-omp-client-version` so Perturn's `/v1/models` returns served models
+        // (`perturn/<model>`) alongside router lanes whenever the team gate is open.
+        let models_fut = async {
+            let req = apply_auth(
+                self.http
+                    .get(&models_url)
+                    .header("x-omp-client-version", env!("CARGO_PKG_VERSION"))
+                    .timeout(Duration::from_secs(10)),
+            );
+            let Ok(resp) = req.send().await else {
+                return Vec::new();
+            };
+            if !resp.status().is_success() {
+                return Vec::new();
+            }
+            let Ok(body) = resp.json::<serde_json::Value>().await else {
+                return Vec::new();
+            };
+            parse_models_endpoint_body(&body)
+        };
+
+        // On Perturn, `/v1/router/catalog` returns the full policy-admitted model catalog
+        // for the user's subscription (including team upstreams), whereas `/v1/models` only
+        // lists routing lanes and served models. Non-Perturn endpoints return 404 and are ignored.
+        let catalog_fut = async {
+            let Some(url) = catalog_url else {
+                return Vec::new();
+            };
+            let req = apply_auth(self.http.get(&url).timeout(Duration::from_secs(10)));
+            let Ok(resp) = req.send().await else {
+                return Vec::new();
+            };
+            if !resp.status().is_success() {
+                return Vec::new();
+            }
+            let Ok(body) = resp.json::<serde_json::Value>().await else {
+                return Vec::new();
+            };
+            parse_router_catalog_body(&body)
+        };
+
+        let (from_models, from_catalog) = tokio::join!(models_fut, catalog_fut);
+        merge_dedup_models(from_models, from_catalog)
+    }
+}
+
+fn parse_models_endpoint_body(body: &serde_json::Value) -> Vec<String> {
+    let mut models = Vec::new();
+    // OpenAI / Perturn / OpenRouter / Anthropic / Ollama format: `{ "data": [{ "id": "..." }] }`
+    if let Some(arr) = body.get("data").and_then(serde_json::Value::as_array) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(serde_json::Value::as_str)
+                && !id.trim().is_empty()
+            {
+                models.push(id.trim().to_string());
+            }
+        }
+    }
+    // Google Gemini format: `{ "models": [{ "name": "models/gemini-2.5-pro" }] }`
+    if let Some(arr) = body.get("models").and_then(serde_json::Value::as_array) {
+        for item in arr {
+            if let Some(name) = item.get("name").and_then(serde_json::Value::as_str) {
+                let clean = name.strip_prefix("models/").unwrap_or(name).trim();
+                if !clean.is_empty() {
+                    models.push(clean.to_string());
+                }
+            }
+        }
+    }
+    models
+}
+
+fn parse_router_catalog_body(body: &serde_json::Value) -> Vec<String> {
+    let Some(arr) = body.get("models").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        // Respect policy admission: skip models explicitly marked `admitted: false`.
+        if item.get("admitted").and_then(serde_json::Value::as_bool) == Some(false) {
+            continue;
+        }
+        let slug = item
+            .get("slug")
+            .or_else(|| item.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(s) = slug {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
+fn merge_dedup_models(primary: Vec<String>, secondary: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::with_capacity(primary.len() + secondary.len());
+    let mut out = Vec::with_capacity(primary.len() + secondary.len());
+    for m in primary.into_iter().chain(secondary) {
+        if seen.insert(m.clone()) {
+            out.push(m);
+        }
+    }
+    out
+}
+
+fn extract_router_headers(headers: &reqwest::header::HeaderMap) -> Option<StreamEvent> {
+    let get = |names: &[&str]| -> Option<String> {
+        for name in names {
+            if let Some(val) = headers
+                .get(*name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(val.to_string());
+            }
+        }
+        None
+    };
+
+    let model = get(&[
+        "x-router-model",
+        "x-omp-model",
+        "x-selected-model",
+        "x-served-model",
+    ]);
+    let tier = get(&["x-router-tier", "x-omp-tier"]);
+    let cost_usd = get(&["x-router-cost", "x-omp-cost-usd"]).and_then(|s| s.parse::<f64>().ok());
+
+    if model.is_some() || tier.is_some() || cost_usd.is_some() {
+        Some(StreamEvent::ResponseMeta {
+            model,
+            tier,
+            cost_usd,
+        })
+    } else {
+        None
+    }
+}
+
+/// Best-effort lookup of the latest non-wasted Perturn router ledger entry for `session_id`
+/// (`GET /v1/router/decisions?limit=5&session=<id>`) so the footer displays the exact chosen
+/// model, tier, and real reported USD cost.
+async fn fetch_perturn_router_decision(
+    http: &reqwest::Client,
+    base_url: &str,
+    auth: &AuthScheme,
+    session_id: &str,
+) -> Option<StreamEvent> {
+    let trimmed = base_url.trim_end_matches('/');
+    let url = format!("{trimmed}/router/decisions?limit=5&session={session_id}");
+    let mut req = http.get(&url).timeout(Duration::from_secs(2));
+    if let AuthScheme::Bearer(key) = auth {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    let entries = body.get("entries")?.as_array()?;
+    let entry = entries.iter().find(|e| {
+        !e.get("wasted")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    })?;
+
+    let model = entry
+        .get("servedSlug")
+        .or_else(|| entry.get("slug"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let tier = entry
+        .get("tier")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let cost_usd = entry.get("reportedUsd").and_then(serde_json::Value::as_f64);
+
+    if model.is_some() || tier.is_some() || cost_usd.is_some() {
+        Some(StreamEvent::ResponseMeta {
+            model,
+            tier,
+            cost_usd,
+        })
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use perturn_protocol::Message;
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    async fn serve_sse(expected_path_contains: &'static str, sse_body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock sse");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    req.contains(expected_path_contains),
+                    "expected path containing {expected_path_contains}, got:\n{req}"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_body}",
+                    sse_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn test_http() -> Client {
+        Client::builder().no_proxy().build().expect("http")
+    }
+
+    async fn collect_events(
+        mut rx: mpsc::Receiver<Result<StreamEvent, LlmError>>,
+    ) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev.expect("stream event"));
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn openai_chat_streams_thinking_text_and_tool_call() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"plan\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let url = serve_sse("/chat/completions", sse).await;
+        let client = HttpLlmClient::new(
+            test_http(),
+            ProviderEndpoint {
+                base_url: url,
+                auth: AuthScheme::Bearer("k".to_string()),
+            },
+            ProviderPolicy::AllowAll,
+        );
+        let req = LlmRequest {
+            provider: "perturn".to_string(),
+            wire: WireProtocol::OpenAiChat,
+            model: "auto".to_string(),
+            system_prompt: "sys".to_string(),
+            messages: vec![Message::user_text("hi")],
+            tools: vec![],
+            max_tokens: None,
+            extra_headers: BTreeMap::new(),
+        };
+        let events = collect_events(client.stream(&req).await.expect("stream")).await;
+        assert!(events.contains(&StreamEvent::ThinkingDelta("plan".to_string())));
+        assert!(events.contains(&StreamEvent::TextDelta("Hello ".to_string())));
+        assert!(events.contains(&StreamEvent::ToolCallStart {
+            id: "call_1".to_string(),
+            name: "read".to_string(),
+        }));
+        assert!(events.contains(&StreamEvent::ToolCallEnd {
+            id: "call_1".to_string(),
+        }));
+    }
+
+    #[tokio::test]
+    async fn anthropic_streams_signed_thinking_and_tool_use() {
+        let sse = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":15}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_xyz\"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"grep\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"pattern\\\":\\\"fn\\\"}\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":9}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        let url = serve_sse("/v1/messages", sse).await;
+        let client = HttpLlmClient::new(
+            test_http(),
+            ProviderEndpoint {
+                base_url: url,
+                auth: AuthScheme::AnthropicApiKey("k".to_string()),
+            },
+            ProviderPolicy::AllowAll,
+        );
+        let req = LlmRequest {
+            provider: "anthropic".to_string(),
+            wire: WireProtocol::AnthropicMessages,
+            model: "claude-sonnet-4".to_string(),
+            system_prompt: "sys".to_string(),
+            messages: vec![Message::user_text("hi")],
+            tools: vec![],
+            max_tokens: Some(1024),
+            extra_headers: BTreeMap::new(),
+        };
+        let events = collect_events(client.stream(&req).await.expect("stream")).await;
+        assert!(events.contains(&StreamEvent::ThinkingDelta("hmm".to_string())));
+        assert!(events.contains(&StreamEvent::ThinkingSignature("sig_xyz".to_string())));
+        assert!(events.contains(&StreamEvent::ToolCallStart {
+            id: "tu_1".to_string(),
+            name: "grep".to_string(),
+        }));
+        assert!(events.contains(&StreamEvent::ToolCallEnd {
+            id: "tu_1".to_string(),
+        }));
+    }
+
+    #[tokio::test]
+    async fn openai_responses_streams_text_reasoning_and_function_call() {
+        let sse = concat!(
+            "event: response.reasoning_summary_text.delta\ndata: {\"delta\":\"step1\"}\n\n",
+            "event: response.output_text.delta\ndata: {\"delta\":\"Answer\"}\n\n",
+            "event: response.output_item.added\ndata: {\"item\":{\"type\":\"function_call\",\"id\":\"fc_item\",\"call_id\":\"call_r1\",\"name\":\"glob\"}}\n\n",
+            "event: response.function_call_arguments.delta\ndata: {\"item_id\":\"fc_item\",\"delta\":\"{\\\"pattern\\\":\\\"*.rs\\\"}\"}\n\n",
+            "event: response.output_item.done\ndata: {\"item\":{\"type\":\"function_call\",\"id\":\"fc_item\",\"call_id\":\"call_r1\"}}\n\n",
+            "event: response.completed\ndata: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}}\n\n"
+        );
+        let url = serve_sse("/responses", sse).await;
+        let client = HttpLlmClient::new(
+            test_http(),
+            ProviderEndpoint {
+                base_url: url,
+                auth: AuthScheme::Bearer("k".to_string()),
+            },
+            ProviderPolicy::AllowAll,
+        );
+        let req = LlmRequest {
+            provider: "openai".to_string(),
+            wire: WireProtocol::OpenAiResponses,
+            model: "gpt-5".to_string(),
+            system_prompt: "sys".to_string(),
+            messages: vec![Message::user_text("hi")],
+            tools: vec![],
+            max_tokens: None,
+            extra_headers: BTreeMap::new(),
+        };
+        let events = collect_events(client.stream(&req).await.expect("stream")).await;
+        assert!(events.contains(&StreamEvent::ThinkingDelta("step1".to_string())));
+        assert!(events.contains(&StreamEvent::TextDelta("Answer".to_string())));
+        assert!(events.contains(&StreamEvent::ToolCallStart {
+            id: "call_r1".to_string(),
+            name: "glob".to_string(),
+        }));
+        assert!(events.contains(&StreamEvent::ToolCallEnd {
+            id: "call_r1".to_string(),
+        }));
+    }
+
+    #[tokio::test]
+    async fn gemini_streams_thought_signature_and_function_call() {
+        let sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"reasoning\",\"thoughtSignature\":\"gsig_1\"},{\"text\":\"Done\"},{\"functionCall\":{\"id\":\"gc_1\",\"name\":\"read\",\"args\":{\"path\":\"Cargo.toml\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":30,\"candidatesTokenCount\":8,\"cachedContentTokenCount\":10}}\n\n";
+        let url = serve_sse(
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            sse,
+        )
+        .await;
+        let client = HttpLlmClient::new(
+            test_http(),
+            ProviderEndpoint {
+                base_url: url,
+                auth: AuthScheme::GoogleApiKey("k".to_string()),
+            },
+            ProviderPolicy::AllowAll,
+        );
+        let req = LlmRequest {
+            provider: "gemini".to_string(),
+            wire: WireProtocol::GeminiNative,
+            model: "gemini-2.5-pro".to_string(),
+            system_prompt: "sys".to_string(),
+            messages: vec![Message::user_text("hi")],
+            tools: vec![],
+            max_tokens: None,
+            extra_headers: BTreeMap::new(),
+        };
+        let events = collect_events(client.stream(&req).await.expect("stream")).await;
+        assert!(events.contains(&StreamEvent::ThinkingDelta("reasoning".to_string())));
+        assert!(events.contains(&StreamEvent::ThinkingSignature("gsig_1".to_string())));
+        assert!(events.contains(&StreamEvent::TextDelta("Done".to_string())));
+        assert!(events.contains(&StreamEvent::ToolCallStart {
+            id: "gc_1".to_string(),
+            name: "read".to_string(),
+        }));
+        assert!(events.contains(&StreamEvent::ToolCallEnd {
+            id: "gc_1".to_string(),
+        }));
+    }
+
+    #[tokio::test]
+    async fn fail_closed_policy_blocks_disallowed_provider_before_io() {
+        let client = HttpLlmClient::new(
+            test_http(),
+            ProviderEndpoint {
+                base_url: "http://127.0.0.1:1".to_string(),
+                auth: AuthScheme::None,
+            },
+            ProviderPolicy::AllowList(vec!["perturn".to_string()]),
+        );
+        let req = LlmRequest {
+            provider: "openai".to_string(),
+            wire: WireProtocol::OpenAiResponses,
+            model: "gpt-5".to_string(),
+            system_prompt: String::new(),
+            messages: vec![],
+            tools: vec![],
+            max_tokens: None,
+            extra_headers: BTreeMap::new(),
+        };
+        let err = client.stream(&req).await.expect_err("must block");
+        assert!(matches!(err, LlmError::ProviderDisallowed { .. }));
+    }
+
+    #[test]
+    fn router_catalog_merges_admitted_models_and_skips_denied() {
+        let from_models = parse_models_endpoint_body(&serde_json::json!({
+            "data": [
+                { "id": "auto" },
+                { "id": "perturn/claude-sonnet-4" }
+            ]
+        }));
+        let from_catalog = parse_router_catalog_body(&serde_json::json!({
+            "models": [
+                { "slug": "perturn/claude-sonnet-4", "admitted": true },
+                { "slug": "anthropic/claude-opus-4", "admitted": true },
+                { "slug": "openai/gpt-5.2-codex", "admitted": true },
+                { "slug": "blocked/secret-model", "admitted": false }
+            ]
+        }));
+        let merged = merge_dedup_models(from_models, from_catalog);
+        assert_eq!(
+            merged,
+            vec![
+                "auto",
+                "perturn/claude-sonnet-4",
+                "anthropic/claude-opus-4",
+                "openai/gpt-5.2-codex",
+            ]
+        );
+    }
+}

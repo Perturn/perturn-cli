@@ -1,0 +1,89 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/perturn-protocol",
+    "crates/perturn-auth",
+    "crates/perturn-llm",
+    "crates/perturn-session",
+    "crates/perturn-tools",
+    "crates/perturn-mcp",
+    "crates/perturn-core",
+    "crates/perturn-plugins",
+    "crates/perturn-tui",
+    "crates/perturn-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/perturn/perturn-cli"
+homepage = "https://perturn.ai"
+authors = ["Perturn Contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+doc_markdown = "allow"
+
+[workspace.dependencies]
+perturn-protocol = { version = "0.1.0", path = "crates/perturn-protocol" }
+perturn-auth = { version = "0.1.0", path = "crates/perturn-auth" }
+perturn-llm = { version = "0.1.0", path = "crates/perturn-llm" }
+perturn-session = { version = "0.1.0", path = "crates/perturn-session" }
+perturn-tools = { version = "0.1.0", path = "crates/perturn-tools" }
+perturn-mcp = { version = "0.1.0", path = "crates/perturn-mcp" }
+perturn-core = { version = "0.1.0", path = "crates/perturn-core" }
+perturn-plugins = { version = "0.1.0", path = "crates/perturn-plugins" }
+perturn-tui = { version = "0.1.0", path = "crates/perturn-tui" }
+
+anyhow = "1"
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
+directories = "6"
+futures-util = "0.3"
+globset = "0.4"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+pulldown-cmark = { version = "0.12", default-features = false }
+ratatui = "0.29"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+resvg = { version = "0.45", default-features = false, features = ["raster-images", "text"] }
+ring = "0.17"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+similar = "2"
+syntect = { version = "5", default-features = false, features = ["default-fancy"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-width = "0.2"
+url = "2"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
