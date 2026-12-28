@@ -721,7 +721,9 @@ fn build_working_status_line(app: &TuiApp, inner_width: usize) -> Line<'static> 
                     .add_modifier(Modifier::ITALIC),
             ),
             Span::styled(
-                format!("(thought {line_count} lines{dur} · Ctrl+T to expand{steer_note} · Esc to abort)"),
+                format!(
+                    "(thought {line_count} lines{dur} · Ctrl+T to expand{steer_note} · Esc to abort)"
+                ),
                 theme.muted_style(),
             ),
         ]);
@@ -2875,6 +2877,37 @@ mod tests {
     }
 
     #[test]
+    fn v04_batch_and_worktree_slash_commands_dispatch_actions() {
+        let mut app = sample_app(ThemeKind::Dark);
+        app.composer.set_text("/worktree list");
+        assert!(matches!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                .as_slice(),
+            [crate::app::AppAction::Worktree(
+                crate::app::WorktreeAppCommand::List
+            )]
+        ));
+
+        app.composer.set_text("/worktree merge feat-x --remove");
+        assert!(matches!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).as_slice(),
+            [crate::app::AppAction::Worktree(
+                crate::app::WorktreeAppCommand::Merge { target, remove: true }
+            )] if target == "feat-x"
+        ));
+
+        app.composer.set_text("/batch add unit tests to all crates");
+        let batch_actions = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            batch_actions.as_slice(),
+            [crate::app::AppAction::SubmitTurn {
+                mode: TurnMode::Agent,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
     fn renders_modal_and_completion_popup_on_tiny_14x7_terminal_without_panic() {
         let mut app = sample_app(ThemeKind::Dark);
         app.composer.set_text("/mo");
@@ -2946,7 +2979,9 @@ mod tests {
         // transient working status row (with live preview) instead of splitting assistant text.
         let backend = TestBackend::new(120, 30);
         let mut terminal = Terminal::new(backend).expect("terminal");
-        terminal.draw(|f| render(f, &app)).expect("draw active thinking");
+        terminal
+            .draw(|f| render(f, &app))
+            .expect("draw active thinking");
         let live_thinking_screen = buffer_text(&terminal);
         assert!(
             live_thinking_screen.contains("Checking edge typecheck"),
@@ -2986,7 +3021,9 @@ mod tests {
 
         // Pressing Ctrl+T mid-stream expands live thinking cleanly above the assistant block.
         app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
-        terminal.draw(|f| render(f, &app)).expect("draw live expanded");
+        terminal
+            .draw(|f| render(f, &app))
+            .expect("draw live expanded");
         let expanded_live = buffer_text(&terminal);
         assert!(expanded_live.contains("Checking edge typecheck"));
         assert!(expanded_live.contains("documented control run, all local"));

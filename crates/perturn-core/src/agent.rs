@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::CoreError;
 use crate::approval::{ApprovalEngine, ApprovalOutcome, ApprovalOverrideResolver};
+use crate::batch::{BatchRuntime, BatchTool};
 use crate::checkpoint::{CheckpointManager, CheckpointRecord, RewindReport};
 use crate::context::{
     compute_context_budget, estimate_context_window, estimate_messages_bytes, should_auto_compact,
@@ -71,6 +72,7 @@ pub struct AgentSession {
     steer_queue: Arc<Mutex<Vec<String>>>,
     rules: RulesAndSkills,
     subagents: Option<Arc<SubagentRuntime>>,
+    batch_runtime: Option<Arc<BatchRuntime>>,
     hooks: HookRegistry,
     checkpoints: CheckpointManager,
     memory: Arc<MemoryStore>,
@@ -87,6 +89,7 @@ pub struct AgentSession {
 
 impl AgentSession {
     /// Starts a new session or resumes an existing one from `store`.
+    #[allow(clippy::too_many_lines)]
     pub fn open(
         opts: SessionOptions,
         llm: Arc<dyn LlmProvider>,
@@ -124,7 +127,7 @@ impl AgentSession {
         let rules = RulesAndSkills::discover(&opts.workspace, opts.home_dir.as_deref());
         tools.register(Arc::new(LoadSkillTool::new(Arc::new(rules.clone()))));
         let hooks = HookRegistry::new();
-        let subagents = if opts.enable_subagents {
+        let (subagents, batch_runtime) = if opts.enable_subagents {
             let rt = Arc::new(
                 SubagentRuntime::new(
                     session_id,
@@ -145,9 +148,30 @@ impl AgentSession {
             rt.set_redactor(Some(redactor.clone()));
             tools.register(Arc::new(TaskTool::new(Arc::clone(&rt))));
             tools.register(Arc::new(TasksTool::new(Arc::clone(&rt))));
-            Some(rt)
+
+            let batch_rt = Arc::new(
+                BatchRuntime::new(
+                    session_id,
+                    opts.workspace.clone(),
+                    opts.home_dir.clone(),
+                    opts.provider.clone(),
+                    opts.wire,
+                    opts.model.clone(),
+                    Arc::clone(&llm),
+                    Arc::clone(&tools),
+                    Arc::clone(&store),
+                )
+                .with_hooks(hooks.clone())
+                .with_approval_policy(opts.approval_policy),
+            );
+            batch_rt.set_sandbox_mode(base_tool_ctx.sandbox_mode);
+            batch_rt.set_permission_rules(PermissionRulesConfig::default());
+            batch_rt.set_redactor(Some(redactor.clone()));
+            tools.register(Arc::new(BatchTool::new(Arc::clone(&batch_rt))));
+
+            (Some(rt), Some(batch_rt))
         } else {
-            None
+            (None, None)
         };
 
         let checkpoints_home = opts
@@ -172,6 +196,7 @@ impl AgentSession {
             steer_queue: Arc::new(Mutex::new(Vec::new())),
             rules,
             subagents,
+            batch_runtime,
             hooks,
             checkpoints,
             memory,
@@ -208,6 +233,9 @@ impl AgentSession {
         if let Some(sub) = &self.subagents {
             sub.set_model(self.opts.model.clone());
         }
+        if let Some(batch) = &self.batch_runtime {
+            batch.set_model(self.opts.model.clone());
+        }
     }
 
     pub const fn reasoning_effort(&self) -> Option<ReasoningEffort> {
@@ -216,6 +244,9 @@ impl AgentSession {
 
     pub fn set_reasoning_effort(&mut self, effort: Option<ReasoningEffort>) {
         self.reasoning_effort = effort;
+        if let Some(batch) = &self.batch_runtime {
+            batch.set_reasoning_effort(effort);
+        }
     }
 
     pub fn set_fast_model(&mut self, model: Option<String>) {
@@ -223,6 +254,9 @@ impl AgentSession {
             let trimmed = m.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())
         });
+        if let Some(batch) = &self.batch_runtime {
+            batch.set_fast_model(self.fast_model.clone());
+        }
     }
 
     pub fn set_local_dlp(&mut self, config: &LocalDlpConfig) {
@@ -231,6 +265,9 @@ impl AgentSession {
         if let Some(sub) = &self.subagents {
             sub.set_redactor(Some(self.redactor.clone()));
         }
+        if let Some(batch) = &self.batch_runtime {
+            batch.set_redactor(Some(self.redactor.clone()));
+        }
     }
 
     pub fn disable_local_dlp(&mut self) {
@@ -238,12 +275,18 @@ impl AgentSession {
         if let Some(sub) = &self.subagents {
             sub.set_redactor(Some(self.redactor.clone()));
         }
+        if let Some(batch) = &self.batch_runtime {
+            batch.set_redactor(Some(self.redactor.clone()));
+        }
     }
 
     pub(crate) fn set_redactor(&mut self, redactor: SecretRedactor) {
         self.redactor.clone_from(&redactor);
         if let Some(sub) = &self.subagents {
-            sub.set_redactor(Some(redactor));
+            sub.set_redactor(Some(redactor.clone()));
+        }
+        if let Some(batch) = &self.batch_runtime {
+            batch.set_redactor(Some(redactor));
         }
     }
 
@@ -278,6 +321,9 @@ impl AgentSession {
         self.checkpoints = CheckpointManager::new(&checkpoints_home, &self.session_id.to_string());
         if let Some(sub) = &self.subagents {
             sub.set_parent_session_id(self.session_id);
+        }
+        if let Some(batch) = &self.batch_runtime {
+            batch.set_parent_session_id(self.session_id);
         }
         Ok(forked)
     }
@@ -377,6 +423,10 @@ impl AgentSession {
         &self.store
     }
 
+    pub fn batch_runtime(&self) -> Option<Arc<BatchRuntime>> {
+        self.batch_runtime.clone()
+    }
+
     pub const fn sandbox_mode(&self) -> perturn_tools::SandboxMode {
         self.base_tool_ctx.sandbox_mode
     }
@@ -385,6 +435,9 @@ impl AgentSession {
         self.base_tool_ctx.sandbox_mode = mode;
         if let Some(sub) = &self.subagents {
             sub.set_sandbox_mode(mode);
+        }
+        if let Some(batch) = &self.batch_runtime {
+            batch.set_sandbox_mode(mode);
         }
     }
 
@@ -410,14 +463,20 @@ impl AgentSession {
         self.approvals =
             ApprovalEngine::new(policy).with_override_resolver(Some(Arc::clone(&resolver)));
         if let Some(sub) = &self.subagents {
-            sub.set_approval_override(Some(resolver));
+            sub.set_approval_override(Some(Arc::clone(&resolver)));
+        }
+        if let Some(batch) = &self.batch_runtime {
+            batch.set_approval_override(Some(resolver));
         }
     }
 
     pub fn set_permission_rules(&mut self, rules: PermissionRulesConfig) {
         self.permission_rules.clone_from(&rules);
         if let Some(sub) = &self.subagents {
-            sub.set_permission_rules(rules);
+            sub.set_permission_rules(rules.clone());
+        }
+        if let Some(batch) = &self.batch_runtime {
+            batch.set_permission_rules(rules);
         }
     }
 
@@ -502,6 +561,9 @@ impl AgentSession {
         if let Some(sub) = &self.subagents {
             sub.set_parent_session_id(self.session_id);
         }
+        if let Some(batch) = &self.batch_runtime {
+            batch.set_parent_session_id(self.session_id);
+        }
         if let Ok(mut q) = self.steer_queue.lock() {
             q.clear();
         }
@@ -540,6 +602,9 @@ impl AgentSession {
         self.rules = RulesAndSkills::discover(&self.opts.workspace, self.opts.home_dir.as_deref());
         if let Some(sub) = &self.subagents {
             sub.set_parent_session_id(self.session_id);
+        }
+        if let Some(batch) = &self.batch_runtime {
+            batch.set_parent_session_id(self.session_id);
         }
         if let Ok(mut q) = self.steer_queue.lock() {
             q.clear();
@@ -801,6 +866,9 @@ impl AgentSession {
         if let Some(sub) = &self.subagents {
             sub.set_events_sink(Some(events_tx.clone()));
         }
+        if let Some(batch) = &self.batch_runtime {
+            batch.set_events_sink(Some(events_tx.clone()));
+        }
 
         for _step in 0..self.opts.max_steps_per_turn {
             if cancel.is_cancelled() {
@@ -862,6 +930,9 @@ impl AgentSession {
                 Err(err) => {
                     if let Some(sub) = &self.subagents {
                         sub.set_events_sink(None);
+                    }
+                    if let Some(batch) = &self.batch_runtime {
+                        batch.set_events_sink(None);
                     }
                     self.turn_system_note = None;
                     self.hooks
@@ -947,6 +1018,9 @@ impl AgentSession {
 
         if let Some(sub) = &self.subagents {
             sub.set_events_sink(None);
+        }
+        if let Some(batch) = &self.batch_runtime {
+            batch.set_events_sink(None);
         }
         self.turn_system_note = None;
 

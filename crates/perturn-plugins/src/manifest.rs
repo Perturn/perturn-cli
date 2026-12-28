@@ -37,6 +37,7 @@ pub const RESERVED_TOOL_NAMES: &[&str] = &[
     "load_skill",
     "task",
     "tasks",
+    "batch",
     "more_tools",
 ];
 

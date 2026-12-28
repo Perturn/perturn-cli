@@ -75,6 +75,16 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "Review uncommitted changes (or diff against base-ref)",
     },
     SlashCommand {
+        name: "/batch",
+        usage: "/batch <goal>",
+        description: "Decompose a task across parallel isolated git worktree agents",
+    },
+    SlashCommand {
+        name: "/worktree",
+        usage: "/worktree [list|create|diff|merge|remove|prune]",
+        description: "Inspect, create, diff, merge, or prune isolated git worktrees",
+    },
+    SlashCommand {
         name: "/effort",
         usage: "/effort [off|low|medium|high|max]",
         description: "Set or cycle reasoning effort / thinking budget (Shift+Tab)",
@@ -544,6 +554,8 @@ impl Composer {
                         | "/fork"
                         | "/export"
                         | "/review"
+                        | "/batch"
+                        | "/worktree"
                         | "/tasks"
                         | "/mcp"
                         | "/mcp add"
