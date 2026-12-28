@@ -258,6 +258,17 @@ impl TextSelection {
     }
 }
 
+/// Worktree management command triggered via `/worktree` in the TUI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeAppCommand {
+    List,
+    Create(Option<String>),
+    Diff(String),
+    Merge { target: String, remove: bool },
+    Remove(String),
+    Prune { force: bool },
+}
+
 /// Side-effect command emitted by [`TuiApp::handle_key`] or [`TuiApp::handle_mouse`] to the async runtime loop.
 #[derive(Debug, Clone)]
 pub enum AppAction {
@@ -294,6 +305,7 @@ pub enum AppAction {
     },
     Mcp(McpAppCommand),
     Plugins(PluginAppCommand),
+    Worktree(WorktreeAppCommand),
     RequestRewindList,
     RewindCheckpoint(String),
     RequestMemoryList,
@@ -611,7 +623,8 @@ impl TuiApp {
             });
         }
         if !step.text.is_empty() {
-            self.transcript.push(TranscriptEntry::Assistant { text: step.text });
+            self.transcript
+                .push(TranscriptEntry::Assistant { text: step.text });
         }
     }
 
@@ -1108,10 +1121,7 @@ impl TuiApp {
                     SubagentStatus::Done | SubagentStatus::Error | SubagentStatus::Aborted
                 );
                 let mut should_summarize = false;
-                if let Some(existing) = self
-                    .subagents
-                    .iter_mut()
-                    .find(|s| s.handle == subagent_id)
+                if let Some(existing) = self.subagents.iter_mut().find(|s| s.handle == subagent_id)
                 {
                     existing.status = status;
                     existing.detail.clone_from(&detail);
@@ -1138,7 +1148,9 @@ impl TuiApp {
                     };
                     self.push_notice(
                         level,
-                        format!("Subagent '{label}' finished: {detail}  (press ↓ then Enter to inspect)"),
+                        format!(
+                            "Subagent '{label}' finished: {detail}  (press ↓ then Enter to inspect)"
+                        ),
                     );
                 }
             }
@@ -1418,6 +1430,8 @@ impl TuiApp {
                                         | "/fork"
                                         | "/export"
                                         | "/review"
+                                        | "/batch"
+                                        | "/worktree"
                                         | "/tasks"
                                         | "/mcp"
                                         | "/mcp add"
@@ -2281,6 +2295,106 @@ impl TuiApp {
                 }
             }
             "/diff" => vec![AppAction::RequestDiff],
+            "/batch" => {
+                if self.reject_if_working() {
+                    return Vec::new();
+                }
+                if !matches!(self.turn_mode, TurnMode::Agent) {
+                    self.push_notice(
+                        NotifyLevel::Warning,
+                        "/batch requires AGENT mode (run `/mode agent` first).",
+                    );
+                    return Vec::new();
+                }
+                let goal = rest.join(" ").trim().to_string();
+                if goal.is_empty() {
+                    self.push_notice(
+                        NotifyLevel::Warning,
+                        "Usage: /batch <goal to decompose across parallel git worktrees>",
+                    );
+                    return Vec::new();
+                }
+                let prompt = format!(
+                    "Decompose the following goal into independent, non-overlapping subtasks and execute them in parallel isolated git worktrees using the `batch` tool (set `merge: false` unless explicitly requested so changes can be reviewed safely). Summarize each worktree's branch, changed files, test results, and merge readiness.\n\nGoal:\n{goal}"
+                );
+                self.commit_active_stream_step();
+                self.transcript.push(TranscriptEntry::User {
+                    text: format!("/batch {goal}"),
+                    images: Vec::new(),
+                });
+                self.is_working = true;
+                vec![AppAction::SubmitTurn {
+                    blocks: vec![ContentBlock::Text { text: prompt }],
+                    mode: TurnMode::Agent,
+                }]
+            }
+            "/worktree" => match rest.first().copied() {
+                None | Some("list" | "ls") => {
+                    vec![AppAction::Worktree(WorktreeAppCommand::List)]
+                }
+                Some("create" | "new") => {
+                    let label = rest
+                        .get(1..)
+                        .map(|s| s.join(" ").trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    vec![AppAction::Worktree(WorktreeAppCommand::Create(label))]
+                }
+                Some("diff") => {
+                    if let Some(&target) = rest.get(1) {
+                        vec![AppAction::Worktree(WorktreeAppCommand::Diff(
+                            target.to_string(),
+                        ))]
+                    } else {
+                        self.push_notice(
+                            NotifyLevel::Warning,
+                            "Usage: /worktree diff <branch-or-name>",
+                        );
+                        Vec::new()
+                    }
+                }
+                Some("merge") => {
+                    if let Some(&target) = rest.get(1) {
+                        let remove = rest.iter().skip(2).any(|a| *a == "--remove" || *a == "-r");
+                        vec![AppAction::Worktree(WorktreeAppCommand::Merge {
+                            target: target.to_string(),
+                            remove,
+                        })]
+                    } else {
+                        self.push_notice(
+                            NotifyLevel::Warning,
+                            "Usage: /worktree merge <branch-or-name> [--remove]",
+                        );
+                        Vec::new()
+                    }
+                }
+                Some("remove" | "rm" | "delete") => {
+                    if let Some(&target) = rest.get(1) {
+                        vec![AppAction::Worktree(WorktreeAppCommand::Remove(
+                            target.to_string(),
+                        ))]
+                    } else {
+                        self.push_notice(
+                            NotifyLevel::Warning,
+                            "Usage: /worktree remove <branch-or-name>",
+                        );
+                        Vec::new()
+                    }
+                }
+                Some("prune") => {
+                    let force = rest
+                        .iter()
+                        .skip(1)
+                        .any(|a| *a == "--all" || *a == "--force");
+                    vec![AppAction::Worktree(WorktreeAppCommand::Prune { force })]
+                }
+                _ => {
+                    self.push_notice(
+                        NotifyLevel::Warning,
+                        "Usage: /worktree [list | create [label] | diff <name> | merge <name> [--remove] | remove <name> | prune [--all]]",
+                    );
+                    Vec::new()
+                }
+            },
             "/router" => {
                 let report =
                     format_router_dashboard(&self.provider, &self.model, &self.router_metrics);

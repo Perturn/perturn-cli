@@ -13,9 +13,9 @@ use perturn_auth::{
     fetch_harness_policy, resolve_valid_credential,
 };
 use perturn_core::{
-    AcpServer, AgentSession, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT, PermissionRulesConfig,
-    SessionOptions, ToolApprovalOverride, create_isolated_worktree, diff_worktree, discover_models,
-    run_rpc_stdio,
+    AcpServer, AgentSession, BatchTaskSpec, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+    PermissionRulesConfig, SessionOptions, ToolApprovalOverride, create_isolated_worktree,
+    diff_worktree_full, discover_models, merge_worktree_into_main, remove_worktree, run_rpc_stdio,
 };
 use perturn_llm::{AuthScheme, HttpLlmClient, LlmProvider, ProviderEndpoint, ProviderPolicy};
 use perturn_mcp::{McpManager, McpToolPolicy};
@@ -38,6 +38,7 @@ use uuid::Uuid;
 use crate::{CliTheme, RunMode};
 
 /// Parameters for launching an agent session from CLI flags.
+#[allow(clippy::struct_excessive_bools)]
 pub struct LaunchParams {
     pub paths: PerturnPaths,
     pub cwd: PathBuf,
@@ -54,6 +55,8 @@ pub struct LaunchParams {
     pub resume_session: Option<Uuid>,
     pub auto_approve: bool,
     pub worktree: bool,
+    pub worktree_name: Option<String>,
+    pub worktree_merge: bool,
     pub max_turns: Option<usize>,
     pub max_budget_usd: Option<f64>,
     pub output_schema: Option<PathBuf>,
@@ -355,6 +358,115 @@ fn check_auto_approve_sandbox(
     }
 }
 
+/// Parameters for executing a deterministic `perturn batch --tasks-file <path>` fan-out.
+#[allow(clippy::struct_excessive_bools)]
+pub struct BatchFileParams {
+    pub paths: PerturnPaths,
+    pub cwd: PathBuf,
+    pub config: Config,
+    pub provider_override: Option<String>,
+    pub model_override: Option<String>,
+    pub effort_override: Option<ReasoningEffort>,
+    pub sandbox_mode: SandboxMode,
+    pub no_redact: bool,
+    pub auto_approve: bool,
+    pub tasks: Vec<BatchTaskSpec>,
+    pub concurrency: usize,
+    pub auto_merge: bool,
+    pub cleanup_unchanged: bool,
+}
+
+/// Runs explicit parallel worktree tasks loaded from a JSON/TOML suite file.
+pub async fn run_batch_file(params: BatchFileParams) -> Result<()> {
+    if let Some(warning) = check_auto_approve_sandbox(
+        params.auto_approve,
+        params.sandbox_mode,
+        detect_sandbox_backend(params.sandbox_mode),
+    )? {
+        eprintln!("{warning}");
+    }
+    if params.sandbox_mode == SandboxMode::ReadOnly {
+        bail!(
+            "`perturn batch` requires write access in isolated worktrees (cannot run with `--sandbox read-only`)"
+        );
+    }
+
+    let resolved = resolve_provider(
+        &params.paths,
+        &params.config,
+        params.provider_override.as_deref(),
+        params.model_override.as_deref(),
+    )
+    .await?;
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .user_agent(format!("perturn-cli/{}", env!("CARGO_PKG_VERSION")))
+        .build()?;
+    let llm: Arc<dyn LlmProvider> =
+        Arc::new(HttpLlmClient::new(http, resolved.endpoint, resolved.policy));
+    let tools = Arc::new(ToolRegistry::with_builtins());
+    let store = Arc::new(SqliteSessionStore::open(&params.paths.sessions_db())?);
+
+    let approval_policy = if params.auto_approve {
+        ApprovalPolicy::FullAuto
+    } else {
+        params.config.approval_policy
+    };
+    let mut session = AgentSession::open(
+        SessionOptions {
+            workspace: params.cwd.clone(),
+            home_dir: Some(params.paths.home_dir.clone()),
+            provider: resolved.provider,
+            wire: resolved.wire,
+            model: resolved.model,
+            approval_policy,
+            max_steps_per_turn: params.config.max_steps_per_turn,
+            headless: true,
+            system_prompt_extra: None,
+            ui_handler: None,
+            session_id: None,
+            enable_subagents: true,
+            auto_compact_threshold_pct: DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+            subagent_meta: None,
+        },
+        llm,
+        tools,
+        store,
+    )?;
+    session.set_fast_model(params.config.fast_model.clone());
+    session.set_reasoning_effort(params.effort_override);
+    session.set_sandbox_mode(params.sandbox_mode);
+    if params.no_redact {
+        session.disable_local_dlp();
+    } else {
+        session.set_local_dlp(&params.config.dlp);
+    }
+    session.set_permission_rules(PermissionRulesConfig {
+        allow: params.config.permissions.allow.clone(),
+        ask: params.config.permissions.ask.clone(),
+        deny: params.config.permissions.deny.clone(),
+    });
+
+    let runtime = session
+        .batch_runtime()
+        .ok_or_else(|| anyhow::anyhow!("batch worktree runtime unavailable"))?;
+    let report = runtime
+        .run_batch(
+            params.tasks,
+            params.concurrency,
+            params.auto_merge,
+            params.cleanup_unchanged,
+            CancellationToken::new(),
+        )
+        .await;
+    println!("{}", report.format_markdown());
+    session.notify_stop("batch_exit").await;
+    if report.failed > 0 && report.succeeded == 0 {
+        bail!("all {} batch worktree task(s) failed", report.failed);
+    }
+    Ok(())
+}
+
 /// Runs the agent in print (`-p`), JSON (`--mode json`), or interactive streaming REPL mode.
 #[allow(clippy::too_many_lines)]
 pub async fn run_agent(params: LaunchParams) -> Result<()> {
@@ -366,9 +478,10 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
         eprintln!("{warning}");
     }
 
-    // Optional git worktree isolation (`--worktree`): run edits in an isolated branch checkout.
+    // Optional git worktree isolation (`--worktree` / `-w`): run edits in an isolated branch checkout.
     let worktree_handle = if params.worktree {
-        match create_isolated_worktree(&params.cwd, "session") {
+        let label = params.worktree_name.as_deref().unwrap_or("session");
+        match create_isolated_worktree(&params.cwd, label) {
             Ok(wt) => {
                 eprintln!(
                     "isolated git worktree created at {} (branch: {})",
@@ -583,19 +696,39 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
 
     bg_tasks.kill_all();
     if let Some(wt) = worktree_handle {
-        if let Ok(diff) = diff_worktree(&wt)
+        if let Ok(diff) = diff_worktree_full(&wt)
             && !diff.trim().is_empty()
         {
-            eprintln!(
-                "\n[worktree] Changes preserved in {} (branch {}). Inspect with `git -C {} diff` or merge branch `{}`.",
-                wt.path.display(),
-                wt.branch,
-                wt.path.display(),
-                wt.branch
-            );
+            if params.worktree_merge && run_res.is_ok() {
+                match merge_worktree_into_main(&wt) {
+                    Ok(msg) => {
+                        eprintln!("\n[worktree] {msg}");
+                        if let Err(e) = remove_worktree(&wt) {
+                            eprintln!("[worktree] cleanup warning: {e}");
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "\n[worktree] Auto-merge failed ({err}). Preserved in {} (branch {}). Run `perturn worktree diff {}` or `perturn worktree merge {}`.",
+                            wt.path.display(),
+                            wt.branch,
+                            wt.branch,
+                            wt.branch
+                        );
+                    }
+                }
+            } else {
+                eprintln!(
+                    "\n[worktree] Changes preserved in {} (branch {}). Inspect with `perturn worktree diff {}` or merge with `perturn worktree merge {} --remove`.",
+                    wt.path.display(),
+                    wt.branch,
+                    wt.branch,
+                    wt.branch
+                );
+            }
         } else {
             eprintln!(
-                "\n[worktree] No uncommitted changes; worktree path: {} (branch {}).",
+                "\n[worktree] No uncommitted changes; worktree path: {} (branch {}). Clean up with `perturn worktree prune`.",
                 wt.path.display(),
                 wt.branch
             );

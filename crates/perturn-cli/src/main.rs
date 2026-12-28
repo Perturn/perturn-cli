@@ -18,7 +18,12 @@ use perturn_auth::{
     persist_issued_credential, poll_authorization, refresh_credential_locked,
     resolve_valid_credential,
 };
-use perturn_core::{EvalReport, EvalSpec, EvalTranscript, evaluate_transcript, format_eval_report};
+use perturn_core::{
+    BatchTasksFile, DEFAULT_BATCH_CONCURRENCY, EvalReport, EvalSpec, EvalTranscript,
+    create_isolated_worktree, diff_worktree_full, evaluate_transcript, format_eval_report,
+    list_worktrees, merge_worktree_into_main, prune_perturn_worktrees, remove_worktree,
+    resolve_worktree_target,
+};
 use perturn_mcp::{
     McpConfigFile, McpManager, McpServerAuth, McpServerConfig, McpToolPolicy, connect_server,
     resolve_auth_headers, sanitize_mcp_tool, scan_plaintext_header_warnings,
@@ -34,9 +39,10 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 use crate::completions::{CompletionShell, generate_completion_script};
-use crate::runner::{LaunchParams, run_agent, run_models_command};
+use crate::runner::{BatchFileParams, LaunchParams, run_agent, run_batch_file, run_models_command};
 
 #[derive(Debug, Parser)]
+#[allow(clippy::struct_excessive_bools)]
 #[command(
     name = "perturn",
     version,
@@ -77,8 +83,16 @@ struct Cli {
     yes: bool,
 
     /// Run this session inside an isolated temporary `git worktree` checkout.
-    #[arg(long, global = true)]
+    #[arg(short = 'w', long, global = true)]
     worktree: bool,
+
+    /// Optional label for the `--worktree` branch (`perturn/wt-<label>-<id>`).
+    #[arg(long = "worktree-name", global = true)]
+    worktree_name: Option<String>,
+
+    /// Auto-merge changes from `--worktree` back into the primary checkout on clean exit (removes worktree on success).
+    #[arg(long = "worktree-merge", global = true)]
+    worktree_merge: bool,
 
     /// Maximum tool-call steps per turn (useful for headless/CI runs).
     #[arg(long, global = true)]
@@ -255,6 +269,67 @@ enum Commands {
     },
     /// Run as an Agent Client Protocol (ACP) v1 stdio server for Zed, JetBrains, Neovim, and Emacs.
     Acp,
+    /// Manage isolated git worktrees created by `--worktree` and `/batch`.
+    Worktree {
+        #[command(subcommand)]
+        action: WorktreeAction,
+    },
+    /// Run parallel tasks across isolated git worktrees (either from a goal prompt or a JSON/TOML tasks file).
+    Batch {
+        /// High-level goal to decompose into parallel isolated worktree tasks.
+        prompt: Option<String>,
+        /// Optional JSON or TOML file listing explicit parallel tasks (`tasks = [{ label, prompt, max_steps }]`).
+        #[arg(long = "tasks-file")]
+        tasks_file: Option<PathBuf>,
+        /// Maximum parallel worktree agents (1..=8).
+        #[arg(short = 'j', long, default_value_t = DEFAULT_BATCH_CONCURRENCY)]
+        concurrency: usize,
+        /// Auto-merge clean worktree changes back into the primary checkout sequentially.
+        #[arg(long)]
+        merge: bool,
+        /// Preserve worktrees even when a worker made no changes.
+        #[arg(long = "keep-unchanged")]
+        keep_unchanged: bool,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum WorktreeAction {
+    /// List active git worktrees (highlighting Perturn-managed `perturn/wt-*` branches).
+    List {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new isolated `perturn/wt-<label>-<id>` worktree from HEAD.
+    Create {
+        /// Optional branch label (defaults to `session`).
+        label: Option<String>,
+    },
+    /// Print the full unified diff (including newly created files) of an isolated worktree.
+    Diff {
+        /// Worktree branch name, suffix after `perturn/wt-`, or directory name/path.
+        target: String,
+    },
+    /// Safely merge an isolated worktree's commits/diff back into the primary checkout.
+    Merge {
+        /// Worktree branch name, suffix after `perturn/wt-`, or directory name/path.
+        target: String,
+        /// Remove the temporary worktree and branch after a clean merge.
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Remove an isolated worktree and delete its temporary branch.
+    Remove {
+        /// Worktree branch name, suffix after `perturn/wt-`, or directory name/path.
+        target: String,
+    },
+    /// Prune finished `perturn/wt-*` worktrees (clean ones by default, or all with `--all`).
+    Prune {
+        /// Also remove Perturn worktrees that have uncommitted changes.
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -507,11 +582,90 @@ async fn main() -> Result<()> {
                 resume_session: cli.resume,
                 auto_approve: cli.yes,
                 worktree: cli.worktree,
+                worktree_name: cli.worktree_name,
+                worktree_merge: cli.worktree_merge,
                 max_turns: cli.max_turns,
                 max_budget_usd: cli.max_budget_usd,
                 output_schema: cli.output_schema,
             })
             .await
+        }
+        Some(Commands::Worktree { action }) => run_worktree_command(&cwd, action),
+        Some(Commands::Batch {
+            prompt,
+            tasks_file,
+            concurrency,
+            merge,
+            keep_unchanged,
+        }) => {
+            validate_launch_flags(cli.max_turns, cli.max_budget_usd)?;
+            let config = Config::load(&paths.config_file(), Some(&project_cfg))?;
+            let effort_override = resolve_effort_override(cli.effort.as_deref(), &config)?;
+            let sandbox_mode = resolve_sandbox_override(cli.sandbox.as_deref(), &config)?;
+            if let Some(file_path) = tasks_file {
+                let suite =
+                    BatchTasksFile::load_from_path(&file_path).map_err(|e| anyhow::anyhow!(e))?;
+                run_batch_file(BatchFileParams {
+                    paths,
+                    cwd,
+                    config,
+                    provider_override: cli.provider,
+                    model_override: cli.model,
+                    effort_override,
+                    sandbox_mode,
+                    no_redact: cli.no_redact,
+                    auto_approve: cli.yes,
+                    tasks: suite.tasks,
+                    concurrency,
+                    auto_merge: merge,
+                    cleanup_unchanged: !keep_unchanged,
+                })
+                .await
+            } else if let Some(goal) = prompt
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+            {
+                let merge_hint = if merge {
+                    "Set `merge: true` so clean non-conflicting worktrees auto-merge back into the primary checkout."
+                } else {
+                    "Set `merge: false` so every worktree branch is preserved for review."
+                };
+                let batch_prompt = format!(
+                    "Decompose the following goal into independent subtasks and execute them in parallel isolated git worktrees using the `batch` tool (concurrency: {concurrency}). {merge_hint} Summarize each worktree's branch, changed files, and status.\n\nGoal:\n{goal}"
+                );
+                let mode = if cli.mode == RunMode::Json {
+                    RunMode::Json
+                } else {
+                    RunMode::Print
+                };
+                run_agent(LaunchParams {
+                    paths,
+                    cwd,
+                    config,
+                    provider_override: cli.provider,
+                    model_override: cli.model,
+                    effort_override,
+                    sandbox_mode,
+                    no_redact: cli.no_redact,
+                    mode,
+                    theme: cli.theme,
+                    turn_mode: TurnMode::Agent,
+                    prompt: Some(batch_prompt),
+                    resume_session: cli.resume,
+                    auto_approve: cli.yes,
+                    worktree: false,
+                    worktree_name: None,
+                    worktree_merge: false,
+                    max_turns: cli.max_turns,
+                    max_budget_usd: cli.max_budget_usd,
+                    output_schema: cli.output_schema,
+                })
+                .await
+            } else {
+                bail!(
+                    "`perturn batch` requires either a goal prompt or `--tasks-file <tasks.json|toml>`"
+                );
+            }
         }
         None => {
             validate_launch_flags(cli.max_turns, cli.max_budget_usd)?;
@@ -543,6 +697,8 @@ async fn main() -> Result<()> {
                 resume_session: cli.resume,
                 auto_approve: cli.yes,
                 worktree: cli.worktree,
+                worktree_name: cli.worktree_name,
+                worktree_merge: cli.worktree_merge,
                 max_turns: cli.max_turns,
                 max_budget_usd: cli.max_budget_usd,
                 output_schema: cli.output_schema,
@@ -1285,6 +1441,89 @@ fn run_plugin_command(
         PluginAction::Secret { id, key, value } => {
             mgr.set_secret(&id, &key, &value)?;
             println!("saved secret '{key}' for plugin '{id}' in native OS credential store");
+        }
+    }
+    Ok(())
+}
+
+fn run_worktree_command(cwd: &std::path::Path, action: WorktreeAction) -> Result<()> {
+    match action {
+        WorktreeAction::List { json } => {
+            let entries = list_worktrees(cwd).map_err(|e| anyhow::anyhow!(e))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            } else if entries.is_empty() {
+                println!("no git worktrees found");
+            } else {
+                for e in entries {
+                    let role = if e.is_main {
+                        "main"
+                    } else if e.is_perturn {
+                        "perturn"
+                    } else {
+                        "linked"
+                    };
+                    let branch = e.branch.as_deref().unwrap_or("(detached)");
+                    let dirty = if e.dirty_files > 0 {
+                        format!(" [{} dirty]", e.dirty_files)
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "[{role:<7}] {branch:<38} {}  {}{dirty}",
+                        e.head,
+                        e.path.display()
+                    );
+                }
+            }
+        }
+        WorktreeAction::Create { label } => {
+            let lbl = label.as_deref().unwrap_or("session");
+            let wt = create_isolated_worktree(cwd, lbl).map_err(|e| anyhow::anyhow!(e))?;
+            println!("branch: {}", wt.branch);
+            println!("path:   {}", wt.path.display());
+        }
+        WorktreeAction::Diff { target } => {
+            let wt = resolve_worktree_target(cwd, &target).map_err(|e| anyhow::anyhow!(e))?;
+            let diff = diff_worktree_full(&wt).map_err(|e| anyhow::anyhow!(e))?;
+            if diff.trim().is_empty() {
+                println!("worktree '{}' has no uncommitted diff", wt.branch);
+            } else {
+                print!("{diff}");
+            }
+        }
+        WorktreeAction::Merge { target, remove } => {
+            let wt = resolve_worktree_target(cwd, &target).map_err(|e| anyhow::anyhow!(e))?;
+            let msg = merge_worktree_into_main(&wt).map_err(|e| anyhow::anyhow!(e))?;
+            println!("{msg}");
+            if remove {
+                remove_worktree(&wt).map_err(|e| anyhow::anyhow!(e))?;
+                println!("removed worktree '{}' ({})", wt.branch, wt.path.display());
+            }
+        }
+        WorktreeAction::Remove { target } => {
+            let wt = resolve_worktree_target(cwd, &target).map_err(|e| anyhow::anyhow!(e))?;
+            remove_worktree(&wt).map_err(|e| anyhow::anyhow!(e))?;
+            println!("removed worktree '{}' ({})", wt.branch, wt.path.display());
+        }
+        WorktreeAction::Prune { all } => {
+            let removed = prune_perturn_worktrees(cwd, all).map_err(|e| anyhow::anyhow!(e))?;
+            if removed.is_empty() {
+                println!(
+                    "{}",
+                    if all {
+                        "no Perturn worktrees to prune"
+                    } else {
+                        "no clean Perturn worktrees to prune (use `--all` to include dirty ones)"
+                    }
+                );
+            } else {
+                println!(
+                    "pruned {} Perturn worktree(s):\n  {}",
+                    removed.len(),
+                    removed.join("\n  ")
+                );
+            }
         }
     }
     Ok(())

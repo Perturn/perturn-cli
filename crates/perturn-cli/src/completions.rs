@@ -45,14 +45,14 @@ _perturn_completions() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    local subcommands="login connect refresh token logout sessions mcp plugin trust update eval config doctor models completions acp"
-    local top_flags="-p --print --mode --theme --turn-mode --effort --sandbox --no-redact -y --yes --worktree --max-turns --max-budget-usd --output-schema --resume --provider --model --cwd -h --help -V --version"
+    local subcommands="login connect refresh token logout sessions mcp plugin trust update eval config doctor models completions acp worktree batch"
+    local top_flags="-p --print --mode --theme --turn-mode --effort --sandbox --no-redact -y --yes -w --worktree --worktree-name --worktree-merge --max-turns --max-budget-usd --output-schema --resume --provider --model --cwd -h --help -V --version"
 
     subcmd=""
     local i
     for ((i = 1; i < COMP_CWORD; i++)); do
         case "${COMP_WORDS[i]}" in
-            login|connect|refresh|token|logout|sessions|mcp|plugin|trust|update|eval|config|doctor|models|completions|acp)
+            login|connect|refresh|token|logout|sessions|mcp|plugin|trust|update|eval|config|doctor|models|completions|acp|worktree|batch)
                 subcmd="${COMP_WORDS[i]}"
                 break
                 ;;
@@ -141,6 +141,12 @@ _perturn_completions() {
         completions)
             COMPREPLY=( $(compgen -W "bash zsh fish powershell --help" -- "${cur}") )
             ;;
+        worktree)
+            COMPREPLY=( $(compgen -W "list create diff merge remove prune --help" -- "${cur}") )
+            ;;
+        batch)
+            COMPREPLY=( $(compgen -W "--tasks-file --concurrency -j --merge --keep-unchanged --help" -- "${cur}") )
+            ;;
         *)
             COMPREPLY=( $(compgen -W "--help" -- "${cur}") )
             ;;
@@ -173,6 +179,8 @@ _perturn() {
         'models:List available models for the active provider'
         'completions:Generate shell completion scripts'
         'acp:Run as an Agent Client Protocol (ACP) v1 stdio server'
+        'worktree:Manage isolated git worktrees'
+        'batch:Run parallel tasks across isolated git worktrees'
     )
 
     _arguments -C \
@@ -184,7 +192,9 @@ _perturn() {
         '--sandbox[OS shell command sandbox mode]:sandbox:(off read-only workspace-write workspace-offline)' \
         '--no-redact[Disable automatic secret redaction in output]' \
         '(-y --yes)'{-y,--yes}'[Auto-approve all tool calls without prompting]' \
-        '--worktree[Run session inside an isolated temporary git worktree]' \
+        '(-w --worktree)'{-w,--worktree}'[Run session inside an isolated temporary git worktree]' \
+        '--worktree-name[Optional label for the temporary git worktree branch]:label:' \
+        '--worktree-merge[Auto-merge clean worktree changes back on exit]' \
         '--max-turns[Maximum tool-call steps per turn]:turns:' \
         '--max-budget-usd[Abort headless run if spend exceeds USD cap]:usd:' \
         '--output-schema[Path to JSON Schema file for structured output]:file:_files' \
@@ -307,7 +317,7 @@ compdef _perturn perturn
 const FISH_COMPLETION: &str = r#"# fish completion for perturn
 # Install: perturn completions fish > ~/.config/fish/completions/perturn.fish
 
-set -l __perturn_subcommands login connect refresh token logout sessions mcp plugin trust update eval config doctor models completions acp
+set -l __perturn_subcommands login connect refresh token logout sessions mcp plugin trust update eval config doctor models completions acp worktree batch
 
 complete -c perturn -f
 
@@ -320,7 +330,9 @@ complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" 
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l sandbox -x -a 'off read-only workspace-write workspace-offline' -d 'OS shell command sandbox mode'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l no-redact -d 'Disable automatic secret redaction'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -s y -l yes -d 'Auto-approve all tool calls without prompting'
-complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l worktree -d 'Run inside an isolated temporary git worktree'
+complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -s w -l worktree -d 'Run inside an isolated temporary git worktree'
+complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l worktree-name -r -d 'Optional label for the temporary git worktree branch'
+complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l worktree-merge -d 'Auto-merge clean worktree changes back on exit'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l max-turns -r -d 'Maximum tool-call steps per turn'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l max-budget-usd -r -d 'Abort headless run if USD spend exceeds cap'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l output-schema -r -F -d 'Path to JSON Schema file for structured output'
@@ -348,6 +360,8 @@ complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" 
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -a models -d 'List available models for the active provider'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -a completions -d 'Generate shell completion scripts'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -a acp -d 'Run as an Agent Client Protocol (ACP) v1 stdio server'
+complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -a worktree -d 'Manage isolated git worktrees'
+complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -a batch -d 'Run parallel tasks across isolated git worktrees'
 
 # Subcommand options and actions
 complete -c perturn -n '__fish_seen_subcommand_from login' -l url -r -d 'Team URL'
@@ -408,6 +422,8 @@ Register-ArgumentCompleter -Native -CommandName perturn -ScriptBlock {
         @{ Name = 'models';      Tip = 'List available models for the active provider' }
         @{ Name = 'completions'; Tip = 'Generate shell completion scripts' }
         @{ Name = 'acp';         Tip = 'Run as an Agent Client Protocol (ACP) v1 stdio server' }
+        @{ Name = 'worktree';    Tip = 'Manage isolated git worktrees' }
+        @{ Name = 'batch';       Tip = 'Run parallel tasks across isolated git worktrees' }
     )
 
     $topFlags = @(
@@ -422,6 +438,9 @@ Register-ArgumentCompleter -Native -CommandName perturn -ScriptBlock {
         @{ Name = '--yes';            Tip = 'Auto-approve all tool calls without prompting' }
         @{ Name = '-y';               Tip = 'Auto-approve all tool calls without prompting' }
         @{ Name = '--worktree';       Tip = 'Run session inside an isolated temporary git worktree' }
+        @{ Name = '-w';               Tip = 'Run session inside an isolated temporary git worktree' }
+        @{ Name = '--worktree-name';  Tip = 'Optional label for the temporary git worktree branch' }
+        @{ Name = '--worktree-merge'; Tip = 'Auto-merge clean worktree changes back on exit' }
         @{ Name = '--max-turns';      Tip = 'Maximum tool-call steps per turn' }
         @{ Name = '--max-budget-usd'; Tip = 'Abort headless run if USD spend exceeds cap' }
         @{ Name = '--output-schema';  Tip = 'Path to JSON Schema file for structured output' }
@@ -481,6 +500,8 @@ Register-ArgumentCompleter -Native -CommandName perturn -ScriptBlock {
         'models'      = @('-f', '--filter', '--json', '--help')
         'completions' = @('bash', 'zsh', 'fish', 'powershell', '--help')
         'acp'         = @('--help')
+        'worktree'    = @('list', 'create', 'diff', 'merge', 'remove', 'prune', '--help')
+        'batch'       = @('--tasks-file', '--concurrency', '-j', '--merge', '--keep-unchanged', '--help')
     }
 
     if ($activeSubcmd -and $subcmdOptions.ContainsKey($activeSubcmd)) {
@@ -519,6 +540,8 @@ mod tests {
         "models",
         "completions",
         "acp",
+        "worktree",
+        "batch",
     ];
 
     const EXPECTED_TOP_FLAGS: &[&str] = &[
@@ -531,6 +554,8 @@ mod tests {
         "--no-redact",
         "--yes",
         "--worktree",
+        "--worktree-name",
+        "--worktree-merge",
         "--max-turns",
         "--max-budget-usd",
         "--output-schema",

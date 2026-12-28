@@ -5,6 +5,7 @@
 pub mod acp;
 pub mod agent;
 pub mod approval;
+pub mod batch;
 pub mod checkpoint;
 pub mod context;
 pub mod headers;
@@ -31,6 +32,11 @@ pub use acp::{ACP_PROTOCOL_VERSION, AcpServer, run_acp_stdio, run_acp_streams};
 pub use agent::{AgentSession, SessionOptions, discover_models};
 pub use approval::{
     ApprovalEngine, ApprovalOutcome, ApprovalOverrideResolver, ToolApprovalOverride,
+};
+pub use batch::{
+    BatchItemResult, BatchRunReport, BatchRuntime, BatchTaskSpec, BatchTasksFile, BatchTool,
+    DEFAULT_BATCH_CONCURRENCY, DEFAULT_BATCH_TASK_STEPS, MAX_BATCH_CONCURRENCY,
+    MAX_BATCH_TASK_STEPS, MAX_BATCH_TASKS,
 };
 pub use checkpoint::{CheckpointManager, CheckpointRecord, FileSnapshot, RewindReport};
 pub use context::{
@@ -63,8 +69,9 @@ pub use telemetry::{
     evaluate_transcript, format_eval_report,
 };
 pub use worktree::{
-    WorktreeHandle, create_isolated_worktree, diff_worktree, merge_worktree_into_main,
-    remove_worktree,
+    WorktreeEntry, WorktreeHandle, create_isolated_worktree, diff_worktree, diff_worktree_full,
+    list_worktrees, merge_worktree_into_main, prune_perturn_worktrees, remove_worktree,
+    resolve_worktree_target, worktree_changed_files, worktree_diff_stat,
 };
 
 /// Runtime configuration for launching an agent session.

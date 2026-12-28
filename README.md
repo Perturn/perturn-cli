@@ -30,6 +30,7 @@ An open-source, high-performance CLI AI coding agent written in Rust for [Pertur
 - **Bidirectional JSON-RPC v2 (`--mode rpc`) & Agent Client Protocol (`perturn acp`):** Versioned Extension Host protocol (`2.0`) for Perturn Desktop/Mobile plus a native **ACP v1** stdio server for Zed, JetBrains IDEs, Neovim, and Emacs.
 - **OS command sandboxing (`--sandbox`, `/sandbox`):** Explicit `off` / `read-only` / `workspace-write` / `workspace-offline` isolation via Linux `bwrap`, macOS Seatbelt (`sandbox-exec`), and Windows restricted execution + comprehensive secret env scrubbing.
 - **Expanded hook lifecycle & custom statusline:** `session_start`, `pre_compact`, `post_compact`, `on_stop`, and `subagent_stop` hooks (native + Claude Code `hooks.json` compatible) plus a global `statusline_command` footer hook.
+- **Parallel worktree fan-out (`/batch`) & full worktree management (`perturn worktree`, `/worktree`):** Fan out independent subtasks across isolated `git worktree` agents concurrently with live subagents-strip progress and conflict-safe merge-back, plus first-class `list`/`create`/`diff`/`merge`/`remove`/`prune` worktree management and `-w`/`--worktree [--worktree-name] [--worktree-merge]`.
 - **Native terminal graphics (`/graphics`):** Auto-detected Kitty Graphics APC, iTerm2 OSC 1337, and Sixel DCS inline image rendering (for Ghostty, Kitty, WezTerm, iTerm2, foot) with automatic `tmux`/`screen` safety and universal truecolor half-block (`▀`) fallback.
 - **CI, telemetry & self-update:** Streaming NDJSON (`--mode json`), `--max-turns`, `--max-budget-usd`, `--output-schema`, OTLP traces, deterministic `perturn eval`, and SHA-256 verified `perturn update`.
 - **MIT licensed:** `unsafe_code = "deny"` across all 10 crates and strict permissive license checking via `deny.toml`.
@@ -87,8 +88,16 @@ echo "list all crates" | perturn --max-turns 2 --max-budget-usd 0.10
 # Streaming NDJSON event stream for scripts & CI
 perturn --mode json -p "run cargo test and report failures"
 
-# Isolated temporary git worktree
-perturn --worktree -p "refactor error handling and run tests"
+# Isolated temporary git worktree (named, optional auto-merge on clean exit)
+perturn -w --worktree-name refactor-errors --worktree-merge -p "refactor error handling and run tests"
+
+# Parallel worktree fan-out & worktree lifecycle management
+perturn batch "add unit tests to auth, tools, and tui crates" --concurrency 4
+perturn batch --tasks-file tasks.toml --merge
+perturn worktree list
+perturn worktree diff <branch>
+perturn worktree merge <branch> --remove
+perturn worktree prune
 
 # Bidirectional JSON-RPC v2 + Extension Host over stdio
 perturn --mode rpc
@@ -131,6 +140,7 @@ perturn update --check
 | `↓` (empty prompt) + `Enter` | Focus subagents strip and inspect a subagent session |
 | `/model` / `/model <query>` | Open scrollable model picker or substring autocomplete |
 | `/init` / `/review [ref]` | Bootstrap `AGENTS.md` / review uncommitted or branch diff |
+| `/batch <goal>` / `/worktree [...]` | Fan out parallel isolated git worktree agents / manage worktrees (`list\|create\|diff\|merge\|remove\|prune`) |
 | `/fork` / `/export [file]` | Fork current SQLite session / export transcript to Markdown |
 | `/plan` / `/mode agent\|ask\|plan\|edit` | Toggle read-only Plan Mode or switch execution mode |
 | `/sandbox [mode]` / `/graphics [proto]` | Cycle/set OS sandbox (`off\|read-only\|workspace-write\|workspace-offline`) or terminal graphics (`auto\|kitty\|iterm2\|sixel\|half-block`) |

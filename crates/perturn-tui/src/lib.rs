@@ -39,7 +39,9 @@ use crossterm::terminal::{
 };
 use futures_util::StreamExt as _;
 use perturn_core::{
-    AgentSession, CheckpointRecord, StatuslineContext, format_budget_report, render_statusline,
+    AgentSession, CheckpointRecord, StatuslineContext, create_isolated_worktree,
+    diff_worktree_full, format_budget_report, list_worktrees, merge_worktree_into_main,
+    prune_perturn_worktrees, remove_worktree, render_statusline, resolve_worktree_target,
 };
 use perturn_mcp::{McpManager, McpServerSnapshot};
 use perturn_plugins::{PluginManager, PluginSlashCommand, PluginSnapshot};
@@ -58,7 +60,7 @@ use uuid::Uuid;
 
 pub use app::{
     ActiveOverlay, ActiveStreamStep, AppAction, AppInit, McpAppCommand, PluginAppCommand,
-    ToolCardStatus, TranscriptEntry, TuiApp,
+    ToolCardStatus, TranscriptEntry, TuiApp, WorktreeAppCommand,
 };
 pub use graphics::{GraphicsPreference, TerminalGraphicsProtocol, detect_graphics_protocol};
 pub use theme::{Theme, ThemeKind};
@@ -992,6 +994,19 @@ fn dispatch_action(
                 }
             });
         }
+        AppAction::Worktree(wt_cmd) => {
+            let ws = workspace.to_path_buf();
+            let tx = notice_tx.clone();
+            tokio::spawn(async move {
+                let notice =
+                    tokio::task::spawn_blocking(move || handle_worktree_app_command(&ws, wt_cmd))
+                        .await
+                        .unwrap_or_else(|e| {
+                            WorkerNotice::Error(format!("worktree task failed: {e}"))
+                        });
+                let _ = tx.send(notice);
+            });
+        }
         AppAction::Plugins(pcmd) => {
             let plugs = Arc::clone(plugins);
             let tx = notice_tx.clone();
@@ -1419,6 +1434,121 @@ async fn run_local_shell(command: &str, cwd: &Path) -> (String, Option<i32>) {
         }
         Ok(Err(e)) => (format!("failed to spawn shell: {e}"), None),
         Err(_) => ("command timed out after 30s".to_string(), None),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_worktree_app_command(workspace: &Path, cmd: WorktreeAppCommand) -> WorkerNotice {
+    match cmd {
+        WorktreeAppCommand::List => match list_worktrees(workspace) {
+            Ok(entries) => {
+                if entries.is_empty() {
+                    WorkerNotice::InfoMessage("No git worktrees found.".to_string())
+                } else {
+                    let mut lines = vec![format!("Git worktrees ({}):", entries.len())];
+                    for e in entries {
+                        let role = if e.is_main {
+                            "main"
+                        } else if e.is_perturn {
+                            "perturn"
+                        } else {
+                            "linked"
+                        };
+                        let branch = e.branch.as_deref().unwrap_or("(detached)");
+                        let dirty = if e.dirty_files > 0 {
+                            format!(" [{} dirty]", e.dirty_files)
+                        } else {
+                            String::new()
+                        };
+                        lines.push(format!(
+                            "  [{role:<7}] {branch} ({}) -> {}{dirty}",
+                            e.head,
+                            e.path.display()
+                        ));
+                    }
+                    WorkerNotice::InfoMessage(lines.join("\n"))
+                }
+            }
+            Err(e) => WorkerNotice::Error(format!("worktree list failed: {e}")),
+        },
+        WorktreeAppCommand::Create(label) => {
+            let lbl = label.as_deref().unwrap_or("session");
+            match create_isolated_worktree(workspace, lbl) {
+                Ok(wt) => WorkerNotice::InfoMessage(format!(
+                    "✓ Created isolated worktree '{}' at {}",
+                    wt.branch,
+                    wt.path.display()
+                )),
+                Err(e) => WorkerNotice::Error(format!("worktree create failed: {e}")),
+            }
+        }
+        WorktreeAppCommand::Diff(target) => match resolve_worktree_target(workspace, &target)
+            .and_then(|wt| diff_worktree_full(&wt).map(|d| (wt, d)))
+        {
+            Ok((wt, diff)) => {
+                if diff.trim().is_empty() {
+                    WorkerNotice::InfoMessage(format!(
+                        "Worktree '{}' has no uncommitted diff.",
+                        wt.branch
+                    ))
+                } else {
+                    let preview: String = diff.chars().take(6_000).collect();
+                    let suffix = if diff.chars().count() > 6_000 {
+                        "\n... (truncated; run `perturn worktree diff` for full patch)"
+                    } else {
+                        ""
+                    };
+                    WorkerNotice::InfoMessage(format!(
+                        "Diff for worktree '{}':\n```diff\n{preview}{suffix}\n```",
+                        wt.branch
+                    ))
+                }
+            }
+            Err(e) => WorkerNotice::Error(format!("worktree diff failed: {e}")),
+        },
+        WorktreeAppCommand::Merge { target, remove } => {
+            match resolve_worktree_target(workspace, &target) {
+                Ok(wt) => match merge_worktree_into_main(&wt) {
+                    Ok(mut msg) => {
+                        if remove {
+                            match remove_worktree(&wt) {
+                                Ok(()) => msg.push_str(" Removed worktree and temporary branch."),
+                                Err(e) => {
+                                    let _ = write!(msg, " (cleanup warning: {e})");
+                                }
+                            }
+                        }
+                        WorkerNotice::InfoMessage(format!("✓ {msg}"))
+                    }
+                    Err(e) => WorkerNotice::Error(format!("worktree merge failed: {e}")),
+                },
+                Err(e) => WorkerNotice::Error(format!("worktree merge failed: {e}")),
+            }
+        }
+        WorktreeAppCommand::Remove(target) => {
+            match resolve_worktree_target(workspace, &target)
+                .and_then(|wt| remove_worktree(&wt).map(|()| wt.branch))
+            {
+                Ok(branch) => {
+                    WorkerNotice::InfoMessage(format!("✓ Removed worktree and branch '{branch}'."))
+                }
+                Err(e) => WorkerNotice::Error(format!("worktree remove failed: {e}")),
+            }
+        }
+        WorktreeAppCommand::Prune { force } => match prune_perturn_worktrees(workspace, force) {
+            Ok(removed) if removed.is_empty() => WorkerNotice::InfoMessage(if force {
+                "No Perturn worktrees to prune.".to_string()
+            } else {
+                "No clean Perturn worktrees to prune (use `/worktree prune --all` to include dirty ones)."
+                    .to_string()
+            }),
+            Ok(removed) => WorkerNotice::InfoMessage(format!(
+                "✓ Pruned {} Perturn worktree(s): {}",
+                removed.len(),
+                removed.join(", ")
+            )),
+            Err(e) => WorkerNotice::Error(format!("worktree prune failed: {e}")),
+        },
     }
 }
 
