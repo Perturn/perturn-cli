@@ -24,8 +24,11 @@ An open-source, high-performance CLI AI coding agent written in Rust for [Pertur
 - **Plugin ecosystem (`perturn-plugins`):**
   - Native `plugin.toml` plugins + **Claude Code plugin compatibility** (`.claude-plugin/plugin.json`, `commands/*.md`, `agents/*.md`, `skills/*/SKILL.md`, `rules/*.md`, `hooks/hooks.json`), stdio JSON-RPC plugins, official built-in plugins (`git-workflow`, `code-quality`, `security-guard`, `perturn-team`), and safe HTTPS/GitHub installs (`perturn plugin install github:owner/repo[@ref]`).
 - **Hardened agent harness (`perturn-core` & `perturn-tools`):**
-  - First-class typed `TurnMode` (`agent`, `ask`, `plan`, `edit`), granular glob permission rules, automatic pre-turn checkpoints & `/rewind`, isolated `--worktree` git checkouts, background `/tasks`, persistent `/memory`, native LSP code navigation, SSRF-hardened web fetch/search, and OS-level subprocess sandboxing.
-  - SQLite WAL session store (`~/.perturn/sessions.db`) with branching, auto-compaction checkpoints, and legacy `pi` JSONL import (`perturn sessions import-legacy`).
+  - First-class typed `TurnMode` (`agent`, `ask`, `plan`, `edit`), granular glob permission rules, atomic multi-file `apply_patch`, automatic post-edit LSP diagnostics (Rust, TypeScript/JS, Python, Go), automatic pre-turn checkpoints & `/rewind`, isolated `--worktree` git checkouts, background `/tasks`, persistent `/memory`, SSRF-hardened web fetch/search, and OS-level subprocess sandboxing.
+  - Open rules & skills discovery (`AGENTS.md`, `CLAUDE.md`, path-scoped `.perturn/rules/*.md`, lazy monorepo subdirectory rules, and portable `SKILL.md` packs across `~/.agents/skills`, `~/.claude/skills`, and `~/.perturn/skills` with `load_skill` + `/<skill>`).
+  - Customizable client-side secret redactor (`[dlp]` in `config.toml`) guarding tool outputs before LLM egress (deferring to Perturn Edge DLP by default when connected to Perturn).
+  - Reasoning effort controls (`off|low|medium|high|max` via `--effort`, `/effort`, or `Shift+Tab`) mapped natively across all 4 wire protocols.
+  - SQLite WAL session store (`~/.perturn/sessions.db`) with `/fork`, `/export`, auto-compaction checkpoints (`fast_model`), and legacy `pi` JSONL import (`perturn sessions import-legacy`).
   - Security-first storage: OS credential stores (Windows DPAPI with volatile zero-wipe / macOS Keychain / Linux Secret Service), `0700`/`0600` private permissions, scrubbed subprocess environments, and SHA-256 workspace trust pins (`perturn trust`).
 - **Bidirectional JSON-RPC v2 (`--mode rpc`) & Agent Client Protocol (`perturn acp`):** Versioned Extension Host protocol (`2.0`) for Perturn Desktop/Mobile plus a native **ACP v1** stdio server for Zed, JetBrains IDEs, Neovim, and Emacs.
 - **OS command sandboxing (`--sandbox`, `/sandbox`):** Explicit `off` / `read-only` / `workspace-write` / `workspace-offline` isolation via Linux `bwrap`, macOS Seatbelt (`sandbox-exec`), and Windows restricted execution + comprehensive secret env scrubbing.
@@ -160,19 +163,25 @@ perturn update --check
 | `perturn-auth` | Perturn `remote.json`, OS credential store interop (DPAPI / Keychain / Secret Service), `refresh.lock`, workspace trust pins |
 | `perturn-llm` | Canonical streaming trait, 4 native wire adapters, fail-closed policy gate, `/v1/models` + `/v1/router/catalog` discovery |
 | `perturn-session` | SQLite WAL session store with branching, pagination, compaction, and legacy `pi` importer |
-| `perturn-tools` | Native coding tools (`read`, `write`, `edit`, `grep`, `glob`, `bash`, `todo`, `ask_user`, `attach_image`), background tasks, LSP, web tools, sandbox |
+| `perturn-tools` | Native coding tools (`read`, `write`, `edit`, `apply_patch`, `grep`, `glob`, `bash`, `todo`, `ask_user`, `attach_image`, `load_skill`), background tasks, LSP, web tools, OS sandbox |
 | `perturn-mcp` | MCP client (stdio & Streamable HTTP/SSE), Perturn MCP Proxy, OAuth 2.1 PKCE, schema sanitization & TOFU pinning |
-| `perturn-plugins` | Plugin loader (`plugin.toml` + Claude Code compat), scrubbed-env hooks, stdio JSON-RPC plugins, official plugins, safe GitHub installer |
-| `perturn-core` | Agent loop, checkpoints/rewind, permissions, memory, worktrees, OTLP/eval, Tokio subagents, compaction & RPC v2 server |
-| `perturn-tui` | Interactive `ratatui` TUI with graphs, SVG/PNG inline rendering, drag selection, `/diff`, `/router`, `/mcp`, `/plugins`, `/model` |
-| `perturn-cli` | `perturn` binary: TUI, REPL, print (`-p`), streaming JSON, `--mode rpc`, `login`, `models`, `doctor`, `mcp`, `plugin`, `trust`, `eval`, `update`, `sessions` |
+| `perturn-plugins` | Plugin loader (`plugin.toml` + Claude Code compat), scrubbed-env lifecycle hooks, stdio JSON-RPC plugins, official plugins, safe GitHub installer |
+| `perturn-core` | Agent loop, checkpoints/rewind, permissions, memory, worktrees & parallel `batch`, OTLP/eval, Tokio subagents, compaction, ACP v1 & RPC v2 server |
+| `perturn-tui` | Interactive `ratatui` TUI with graphs, native Kitty/iTerm2/Sixel & half-block SVG/PNG rendering, drag selection, `/diff`, `/router`, `/mcp`, `/plugins`, `/model`, `/batch`, `/worktree` |
+| `perturn-cli` | `perturn` binary: TUI, REPL, print (`-p`), streaming JSON, `--mode rpc`, `acp`, `worktree`, `batch`, `login`, `models`, `doctor`, `mcp`, `plugin`, `trust`, `eval`, `update`, `sessions`, `completions` |
 
 ## Documentation
 
-- [Architecture Overview](docs/architecture.md)
-- [Providers, Routing & Auth](docs/providers.md)
-- [JSON-RPC v2 & Extension Host Protocol](docs/protocol.md)
-- [Performance Benchmarks](docs/benchmarks.md)
+| Guide | What It Covers |
+| --- | --- |
+| [CLI Reference](docs/cli-reference.md) | Installation, shell completions, self-update, every flag & subcommand (`worktree`, `batch`, `acp`, `mcp`, `plugin`, `trust`, `eval`), OS sandboxing, headless/CI recipes, OTLP tracing, and env vars |
+| [Interactive TUI, Workflows & Tools](docs/tui-and-workflows.md) | All keyboard shortcuts, slash commands (`/batch`, `/worktree`, `/sandbox`, `/graphics`, `/init`, `/review`, `/fork`, `/export`, `/effort`), follow-up queue & mid-turn steering, `@file`, `!shell`, Unicode graphs, native terminal graphics & SVG previews, subagents, built-in tools & auto-LSP diagnostics |
+| [Configuration, Skills, Rules & Security](docs/configuration-and-security.md) | `config.toml`, granular permissions, OS command sandboxing (`--sandbox`), global `statusline_command`, project security clamps, `AGENTS.md`/`CLAUDE.md`/monorepo rules, open `SKILL.md` packs, customizable `[dlp]` secret redactor, and `perturn trust` |
+| [MCP Servers & Plugins](docs/mcp-and-plugins.md) | Stdio & Streamable HTTP/SSE MCP servers, OAuth 2.1 PKCE, TOFU tool pinning, Perturn MCP Proxy, official plugin packs, Claude Code plugin & `hooks.json` compatibility, all 9 lifecycle hooks, and authoring custom plugins |
+| [Providers, Routing & Auth](docs/providers.md) | All 4 native wire protocols, reasoning effort mapping, built-in & custom providers, and Perturn team login |
+| [JSON-RPC v2, Extension Host & ACP Protocol](docs/protocol.md) | Bidirectional `--mode rpc` framing, session/model/turn methods, streaming notifications, reverse Extension Host tools & hooks, and Agent Client Protocol (`perturn acp`) for Zed, JetBrains, Neovim & Emacs |
+| [Architecture Overview](docs/architecture.md) | 10-crate workspace graph, design principles, and runtime lifecycle |
+| [Performance Benchmarks](docs/benchmarks.md) | Binary size, cold-start latency, and local reproduction commands |
 
 ## Development
 
