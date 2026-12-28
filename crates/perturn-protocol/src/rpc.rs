@@ -119,7 +119,8 @@ pub enum InboundFrame {
 impl InboundFrame {
     /// Parses one JSONL line as either a request/notification (has `method`) or a response.
     pub fn parse_line(line: &str) -> Result<Self, RpcError> {
-        let val: Value = serde_json::from_str(line)
+        let cleaned = line.trim_start_matches('\u{feff}').trim();
+        let val: Value = serde_json::from_str(cleaned)
             .map_err(|e| RpcError::new(error_codes::PARSE_ERROR, format!("invalid JSON: {e}")))?;
         if val.get("method").is_some() {
             let req: RpcRequest = serde_json::from_value(val).map_err(|e| {
@@ -295,10 +296,15 @@ pub struct RegisterCommandsParams {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HookPoint {
+    SessionStart,
     BeforeTurn,
     BeforeToolCall,
     AfterToolResult,
     AfterTurn,
+    PreCompact,
+    PostCompact,
+    OnStop,
+    SubagentStop,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -345,6 +351,8 @@ pub struct HostHookDecision {
     pub modified_input: Option<Value>,
     #[serde(default)]
     pub system_note: Option<String>,
+    #[serde(default)]
+    pub custom_instructions: Option<String>,
 }
 
 fn default_continue() -> String {
@@ -396,6 +404,21 @@ mod tests {
         let resp_line = r#"{"jsonrpc":"2.0","id":7,"result":{"action":"continue"}}"#;
         let parsed_resp = InboundFrame::parse_line(resp_line).expect("parse resp");
         assert!(matches!(parsed_resp, InboundFrame::Response(r) if r.id == json!(7)));
+
+        // Leading UTF-8 BOM + whitespace must be stripped cleanly.
+        let bom_line = format!("\u{feff}  {req_line}  ");
+        let parsed_bom = InboundFrame::parse_line(&bom_line).expect("parse bom req");
+        assert!(matches!(parsed_bom, InboundFrame::Request(r) if r.method == "initialize"));
+
+        let decision: HostHookDecision = serde_json::from_value(json!({
+            "action": "continue",
+            "custom_instructions": "Keep build errors"
+        }))
+        .expect("deserialize HostHookDecision");
+        assert_eq!(
+            decision.custom_instructions.as_deref(),
+            Some("Keep build errors")
+        );
     }
 
     #[test]
@@ -410,5 +433,27 @@ mod tests {
         assert!(note.id.is_none());
         assert_eq!(note.method, "turn.settled");
         assert_eq!(note.params["turn_id"], "t1");
+    }
+
+    #[test]
+    fn serializes_all_hook_points_as_snake_case() {
+        let cases = [
+            (HookPoint::SessionStart, "session_start"),
+            (HookPoint::BeforeTurn, "before_turn"),
+            (HookPoint::BeforeToolCall, "before_tool_call"),
+            (HookPoint::AfterToolResult, "after_tool_result"),
+            (HookPoint::AfterTurn, "after_turn"),
+            (HookPoint::PreCompact, "pre_compact"),
+            (HookPoint::PostCompact, "post_compact"),
+            (HookPoint::OnStop, "on_stop"),
+            (HookPoint::SubagentStop, "subagent_stop"),
+        ];
+        for (variant, expected) in cases {
+            let encoded = serde_json::to_value(variant).expect("serialize HookPoint");
+            assert_eq!(encoded, json!(expected));
+            let decoded: HookPoint =
+                serde_json::from_value(encoded).expect("deserialize HookPoint");
+            assert_eq!(decoded, variant);
+        }
     }
 }

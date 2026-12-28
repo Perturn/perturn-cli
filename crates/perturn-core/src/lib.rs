@@ -2,6 +2,7 @@
 //! Perturn router header middleware, rules/skills discovery, context compaction, subagents,
 //! and SQLite session persistence.
 
+pub mod acp;
 pub mod agent;
 pub mod approval;
 pub mod checkpoint;
@@ -14,6 +15,7 @@ pub mod redact;
 pub mod rpc;
 pub mod rules;
 pub mod skill_tool;
+pub mod statusline;
 pub mod subagent;
 pub mod telemetry;
 pub mod worktree;
@@ -25,6 +27,7 @@ use perturn_llm::ProviderPolicy;
 use perturn_protocol::TurnMode;
 use thiserror::Error;
 
+pub use acp::{ACP_PROTOCOL_VERSION, AcpServer, run_acp_stdio, run_acp_streams};
 pub use agent::{AgentSession, SessionOptions, discover_models};
 pub use approval::{
     ApprovalEngine, ApprovalOutcome, ApprovalOverrideResolver, ToolApprovalOverride,
@@ -38,7 +41,7 @@ pub use headers::{
     SubagentHeaderMeta, derive_agentdox_scope, derive_workspace_origin, perturn_router_headers,
     perturn_router_headers_full,
 };
-pub use hooks::{AgentHook, BeforeToolOutcome, BeforeTurnOutcome, HookRegistry};
+pub use hooks::{AgentHook, BeforeToolOutcome, BeforeTurnOutcome, HookRegistry, PreCompactOutcome};
 pub use memory::{
     MemoryEntry, MemoryForgetTool, MemoryKind, MemorySaveTool, MemoryScope, MemoryStore,
 };
@@ -50,6 +53,10 @@ pub use redact::{RedactOutcome, RedactionHit, SecretRedactor};
 pub use rpc::{run_rpc_stdio, run_rpc_stream};
 pub use rules::{DiscoveredSkill, LoadedRule, PathScopedRule, RulesAndSkills};
 pub use skill_tool::LoadSkillTool;
+pub use statusline::{
+    DEFAULT_STATUSLINE_TIMEOUT_MS, MAX_STATUSLINE_CHARS, StatuslineContext, render_statusline,
+    render_statusline_with_timeout, sanitize_statusline_output,
+};
 pub use subagent::{SubagentResult, SubagentRuntime, SubagentSpec, TaskTool, TasksTool};
 pub use telemetry::{
     EvalCase, EvalCaseResult, EvalReport, EvalSpec, EvalTranscript, OtlpTracer, SpanRecord,

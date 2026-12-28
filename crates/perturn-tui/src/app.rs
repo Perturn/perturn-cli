@@ -15,6 +15,7 @@ use perturn_protocol::{
     UiRequest, UiResponse,
 };
 use perturn_session::SessionSummary;
+use perturn_tools::{SandboxMode, detect_sandbox_backend};
 use ratatui::style::Color;
 use ratatui::text::Line;
 use tokio::sync::oneshot;
@@ -26,6 +27,7 @@ use crate::composer::{
     CompletionPopup, Composer, SLASH_COMMANDS, filter_ranked_models, scan_workspace_files,
 };
 use crate::diff_view::{RouterTurnMetric, format_router_dashboard};
+use crate::graphics::{GraphicsPreference, TerminalGraphicsProtocol};
 use crate::images::{
     AttachedImage, INLINE_PREVIEW_MAX_COLS, INLINE_PREVIEW_MAX_ROWS,
     render_inline_image_from_base64,
@@ -235,6 +237,7 @@ pub enum AppAction {
     AbortTurn,
     SwitchModel(String),
     SetEffort(Option<ReasoningEffort>),
+    SetSandbox(SandboxMode),
     RefreshModels,
     NewSession,
     ForkSession(Option<String>),
@@ -295,6 +298,9 @@ pub struct TuiApp {
     pub git_branch: Option<String>,
     pub turn_mode: TurnMode,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub sandbox_mode: SandboxMode,
+    pub graphics_protocol: TerminalGraphicsProtocol,
+    pub custom_statusline: Option<String>,
     pub theme: Theme,
     pub show_thinking: bool,
     pub expand_tools: bool,
@@ -350,6 +356,9 @@ impl TuiApp {
             git_branch,
             turn_mode: init.turn_mode,
             reasoning_effort: None,
+            sandbox_mode: SandboxMode::Off,
+            graphics_protocol: init.options.graphics_protocol,
+            custom_statusline: None,
             theme,
             show_thinking: init.options.show_thinking,
             expand_tools: init.options.expand_tools,
@@ -1282,6 +1291,13 @@ impl TuiApp {
                                     "/model"
                                         | "/mode"
                                         | "/theme"
+                                        | "/sandbox"
+                                        | "/graphics"
+                                        | "/effort"
+                                        | "/fork"
+                                        | "/export"
+                                        | "/review"
+                                        | "/tasks"
                                         | "/mcp"
                                         | "/mcp add"
                                         | "/mcp auth"
@@ -1996,7 +2012,8 @@ impl TuiApp {
         if trimmed.is_empty() && self.attached_images.is_empty() {
             return Vec::new();
         }
-        self.composer.push_history(trimmed);
+        let history_entry = redact_history_entry(trimmed);
+        self.composer.push_history(&history_entry);
         self.composer.clear();
         self.scroll_from_bottom = 0;
 
@@ -2056,6 +2073,17 @@ impl TuiApp {
         }]
     }
 
+    fn reject_if_working(&mut self) -> bool {
+        if self.is_working {
+            self.push_notice(
+                NotifyLevel::Warning,
+                "Wait for the current turn to finish or press Esc to abort first.",
+            );
+            return true;
+        }
+        false
+    }
+
     #[allow(clippy::too_many_lines)]
     fn handle_slash_command(&mut self, input: &str) -> Vec<AppAction> {
         let mut parts = input.split_whitespace();
@@ -2113,7 +2141,12 @@ impl TuiApp {
                 }
                 Vec::new()
             }
-            "/rewind" => vec![AppAction::RequestRewindList],
+            "/rewind" => {
+                if self.reject_if_working() {
+                    return Vec::new();
+                }
+                vec![AppAction::RequestRewindList]
+            }
             "/memory" => vec![AppAction::RequestMemoryList],
             "/tasks" => {
                 if rest.first().copied() == Some("kill")
@@ -2175,6 +2208,9 @@ impl TuiApp {
                 }
             },
             "/init" => {
+                if self.reject_if_working() {
+                    return Vec::new();
+                }
                 let prompt = "Inspect this repository (README, build manifests, directory layout, tests, and linters) and create or update a concise `AGENTS.md` at the workspace root documenting the project overview, key directories, build/test/lint commands, and coding conventions. Keep it practical and under 120 lines.";
                 self.transcript.push(TranscriptEntry::User {
                     text: "/init".to_string(),
@@ -2189,6 +2225,9 @@ impl TuiApp {
                 }]
             }
             "/review" => {
+                if self.reject_if_working() {
+                    return Vec::new();
+                }
                 let diff_target = rest.first().copied();
                 let diff_cmd = match diff_target {
                     Some(base) => format!("git diff {base}...HEAD"),
@@ -2238,7 +2277,79 @@ impl TuiApp {
                     vec![AppAction::SetEffort(Some(next))]
                 }
             }
+            "/sandbox" => {
+                let next_turn_note = if self.is_working {
+                    " (applies to next turn)"
+                } else {
+                    ""
+                };
+                if let Some(&arg) = rest.first() {
+                    if let Ok(mode) = arg.parse::<SandboxMode>() {
+                        self.sandbox_mode = mode;
+                        let backend = detect_sandbox_backend(mode);
+                        self.push_notice(
+                            NotifyLevel::Info,
+                            format!(
+                                "OS sandbox mode set to {mode} (backend: {backend}){next_turn_note}."
+                            ),
+                        );
+                        vec![AppAction::SetSandbox(mode)]
+                    } else {
+                        self.push_notice(
+                            NotifyLevel::Warning,
+                            "Usage: /sandbox [off|read-only|workspace-write|workspace-offline]",
+                        );
+                        Vec::new()
+                    }
+                } else {
+                    let next = self.sandbox_mode.next();
+                    self.sandbox_mode = next;
+                    let backend = detect_sandbox_backend(next);
+                    self.push_notice(
+                        NotifyLevel::Info,
+                        format!(
+                            "OS sandbox mode cycled to {next} (backend: {backend}){next_turn_note}."
+                        ),
+                    );
+                    vec![AppAction::SetSandbox(next)]
+                }
+            }
+            "/graphics" => {
+                if let Some(&arg) = rest.first() {
+                    match arg.parse::<GraphicsPreference>() {
+                        Ok(pref) => {
+                            let resolved = pref.resolve();
+                            self.graphics_protocol = resolved;
+                            self.push_notice(
+                                NotifyLevel::Info,
+                                format!(
+                                    "Terminal graphics protocol set to {} (preference: {}).",
+                                    resolved.label(),
+                                    pref.label()
+                                ),
+                            );
+                        }
+                        Err(_) => {
+                            self.push_notice(
+                                NotifyLevel::Warning,
+                                "Usage: /graphics [auto|kitty|iterm2|sixel|half-block]",
+                            );
+                        }
+                    }
+                } else {
+                    let next = self.graphics_protocol.next();
+                    self.graphics_protocol = next;
+                    self.push_notice(
+                        NotifyLevel::Info,
+                        format!("Terminal graphics protocol cycled to {}.", next.label()),
+                    );
+                }
+                Vec::new()
+            }
             "/fork" => {
+                if self.reject_if_working() {
+                    return Vec::new();
+                }
                 let title = (!rest.is_empty()).then(|| rest.join(" "));
                 vec![AppAction::ForkSession(title)]
             }
@@ -2273,6 +2384,9 @@ impl TuiApp {
                 Vec::new()
             }
             "/new" | "/clear" => {
+                if self.reject_if_working() {
+                    return Vec::new();
+                }
                 self.transcript.clear();
                 self.subagents.clear();
                 self.subagent_bar_focused = false;
@@ -2284,9 +2398,17 @@ impl TuiApp {
                 self.turns_completed = 0;
                 vec![AppAction::NewSession]
             }
-            "/resume" => vec![AppAction::RequestResumeList],
+            "/resume" => {
+                if self.reject_if_working() {
+                    return Vec::new();
+                }
+                vec![AppAction::RequestResumeList]
+            }
             "/sessions" => vec![AppAction::RequestSessionsList],
             "/compact" => {
+                if self.reject_if_working() {
+                    return Vec::new();
+                }
                 self.is_working = true;
                 self.push_notice(NotifyLevel::Info, "Compacting earlier conversation turns…");
                 vec![AppAction::CompactSession]
@@ -2364,6 +2486,9 @@ impl TuiApp {
                     .find(|c| c.name.eq_ignore_ascii_case(bare))
                     .cloned()
                 {
+                    if self.reject_if_working() {
+                        return Vec::new();
+                    }
                     let arg_str = rest.join(" ");
                     let expanded = pcmd.render_prompt(&arg_str);
                     self.transcript.push(TranscriptEntry::User {
@@ -2383,6 +2508,9 @@ impl TuiApp {
                     .find(|s| s.name.eq_ignore_ascii_case(bare))
                     .cloned()
                 {
+                    if self.reject_if_working() {
+                        return Vec::new();
+                    }
                     let arg_str = rest.join(" ");
                     self.transcript.push(TranscriptEntry::User {
                         text: format!("/{} {arg_str}", skill.name).trim().to_string(),
@@ -2701,6 +2829,43 @@ fn parse_mcp_add_slash(args: &[&str]) -> Result<(String, McpServerConfig, bool),
     }
 }
 
+fn redact_history_entry(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut redact_next = false;
+    let mut start = 0usize;
+
+    while start < input.len() {
+        if let Some(ch) = input[start..].chars().next()
+            && ch.is_whitespace()
+        {
+            out.push(ch);
+            start += ch.len_utf8();
+            continue;
+        }
+        let end = input[start..]
+            .find(char::is_whitespace)
+            .map_or(input.len(), |rel| start + rel);
+        let token = &input[start..end];
+
+        if redact_next {
+            out.push_str("[REDACTED]");
+            redact_next = false;
+        } else if token == "--token" || token == "-t" {
+            out.push_str(token);
+            redact_next = true;
+        } else if token.starts_with("--token=") {
+            out.push_str("--token=[REDACTED]");
+        } else if token.starts_with("-t=") {
+            out.push_str("-t=[REDACTED]");
+        } else {
+            out.push_str(token);
+        }
+        start = end;
+    }
+
+    out
+}
+
 fn popup_len(popup: &CompletionPopup) -> usize {
     match popup {
         CompletionPopup::Slash { items } => items.len(),
@@ -2774,10 +2939,128 @@ pub fn detect_git_branch(workspace: &Path) -> Option<String> {
         if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
             return Some(branch.to_string());
         }
-        if trimmed.len() >= 7 {
-            return Some(trimmed[..7].to_string());
+        let short: String = trimmed.chars().take(7).collect();
+        if short.chars().count() >= 7 {
+            return Some(short);
         }
         return None;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn test_app() -> TuiApp {
+        TuiApp::new(AppInit {
+            session_id: Uuid::nil(),
+            provider: "perturn".to_string(),
+            model: "auto".to_string(),
+            workspace: PathBuf::from("/workspace/demo"),
+            turn_mode: TurnMode::Agent,
+            options: TuiOptions {
+                skip_startup_animation: true,
+                ..TuiOptions::default()
+            },
+            initial_messages: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn guards_turn_starting_and_session_resetting_commands_while_working() {
+        let mut app = test_app();
+        app.available_skills.push(DiscoveredSkill {
+            name: "audit".to_string(),
+            description: "Audit".to_string(),
+            path: PathBuf::from("skills/audit/SKILL.md"),
+        });
+        app.plugin_commands.push(PluginSlashCommand {
+            plugin_id: "demo".to_string(),
+            name: "deploy".to_string(),
+            description: "Deploy".to_string(),
+            prompt_template: "Run deploy".to_string(),
+        });
+        app.is_working = true;
+
+        for cmd in [
+            "/init",
+            "/review",
+            "/compact",
+            "/new",
+            "/clear",
+            "/resume",
+            "/fork demo",
+            "/rewind",
+            "/audit",
+            "/deploy",
+        ] {
+            app.composer.set_text(cmd);
+            let actions = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(
+                actions.is_empty(),
+                "command `{cmd}` must not emit actions while working"
+            );
+            assert!(matches!(
+                app.transcript.last(),
+                Some(TranscriptEntry::Notice {
+                    level: NotifyLevel::Warning,
+                    message,
+                }) if message.contains("Wait for the current turn to finish")
+            ));
+        }
+
+        // `/sandbox` while working updates mode and clarifies it applies to next turn.
+        app.composer.set_text("/sandbox read-only");
+        let sbx_actions = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            sbx_actions.as_slice(),
+            [AppAction::SetSandbox(SandboxMode::ReadOnly)]
+        ));
+        assert!(matches!(
+            app.transcript.last(),
+            Some(TranscriptEntry::Notice { message, .. })
+                if message.contains("(applies to next turn)")
+        ));
+    }
+
+    #[test]
+    fn redacts_tokens_before_pushing_to_composer_history() {
+        let mut app = test_app();
+        app.composer
+            .set_text("/mcp auth github --token ghp_supersecret123");
+        let actions = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            actions.as_slice(),
+            [AppAction::Mcp(McpAppCommand::Authenticate {
+                name,
+                bearer_token: Some(tok),
+            })] if name == "github" && tok == "ghp_supersecret123"
+        ));
+
+        app.composer.history_prev();
+        assert_eq!(app.composer.text(), "/mcp auth github --token [REDACTED]");
+
+        assert_eq!(
+            redact_history_entry("/mcp auth linear -t lin_secret_99"),
+            "/mcp auth linear -t [REDACTED]"
+        );
+        assert_eq!(
+            redact_history_entry("/mcp auth linear --token=lin_secret_99"),
+            "/mcp auth linear --token=[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn detect_git_branch_handles_non_ascii_head_without_panic() {
+        let dir = tempdir().expect("tempdir");
+        let git_dir = dir.path().join(".git");
+        std::fs::create_dir_all(&git_dir).expect("mkdir .git");
+        std::fs::write(git_dir.join("HEAD"), "日本語ブランチテスト\n").expect("write HEAD");
+        assert_eq!(
+            detect_git_branch(dir.path()).as_deref(),
+            Some("日本語ブランチ")
+        );
+    }
 }

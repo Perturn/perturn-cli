@@ -45,14 +45,14 @@ _perturn_completions() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    local subcommands="login connect refresh token logout sessions mcp plugin trust update eval config doctor models completions"
-    local top_flags="-p --print --mode --theme --turn-mode --effort --no-redact -y --yes --worktree --max-turns --max-budget-usd --output-schema --resume --provider --model --cwd -h --help -V --version"
+    local subcommands="login connect refresh token logout sessions mcp plugin trust update eval config doctor models completions acp"
+    local top_flags="-p --print --mode --theme --turn-mode --effort --sandbox --no-redact -y --yes --worktree --max-turns --max-budget-usd --output-schema --resume --provider --model --cwd -h --help -V --version"
 
     subcmd=""
     local i
     for ((i = 1; i < COMP_CWORD; i++)); do
         case "${COMP_WORDS[i]}" in
-            login|connect|refresh|token|logout|sessions|mcp|plugin|trust|update|eval|config|doctor|models|completions)
+            login|connect|refresh|token|logout|sessions|mcp|plugin|trust|update|eval|config|doctor|models|completions|acp)
                 subcmd="${COMP_WORDS[i]}"
                 break
                 ;;
@@ -61,7 +61,7 @@ _perturn_completions() {
 
     case "${prev}" in
         --mode)
-            COMPREPLY=( $(compgen -W "tui repl print json rpc" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "tui repl print json rpc acp" -- "${cur}") )
             return 0
             ;;
         --theme)
@@ -73,7 +73,11 @@ _perturn_completions() {
             return 0
             ;;
         --effort)
-            COMPREPLY=( $(compgen -W "low medium high" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "off low medium high max" -- "${cur}") )
+            return 0
+            ;;
+        --sandbox)
+            COMPREPLY=( $(compgen -W "off read-only workspace-write workspace-offline" -- "${cur}") )
             return 0
             ;;
         --provider)
@@ -168,14 +172,16 @@ _perturn() {
         'doctor:Check local environment, configuration, and providers'
         'models:List available models for the active provider'
         'completions:Generate shell completion scripts'
+        'acp:Run as an Agent Client Protocol (ACP) v1 stdio server'
     )
 
     _arguments -C \
         '(-p --print)'{-p,--print}'[One-shot prompt to execute headlessly]:prompt:' \
-        '--mode[Execution mode]:mode:(tui repl print json rpc)' \
+        '--mode[Execution mode]:mode:(tui repl print json rpc acp)' \
         '--theme[TUI color theme]:theme:(dark light)' \
         '--turn-mode[Turn mode]:turn_mode:(agent ask plan)' \
-        '--effort[Reasoning effort level]:effort:(low medium high)' \
+        '--effort[Reasoning effort level]:effort:(off low medium high max)' \
+        '--sandbox[OS shell command sandbox mode]:sandbox:(off read-only workspace-write workspace-offline)' \
         '--no-redact[Disable automatic secret redaction in output]' \
         '(-y --yes)'{-y,--yes}'[Auto-approve all tool calls without prompting]' \
         '--worktree[Run session inside an isolated temporary git worktree]' \
@@ -301,16 +307,17 @@ compdef _perturn perturn
 const FISH_COMPLETION: &str = r#"# fish completion for perturn
 # Install: perturn completions fish > ~/.config/fish/completions/perturn.fish
 
-set -l __perturn_subcommands login connect refresh token logout sessions mcp plugin trust update eval config doctor models completions
+set -l __perturn_subcommands login connect refresh token logout sessions mcp plugin trust update eval config doctor models completions acp
 
 complete -c perturn -f
 
 # Top-level flags
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -s p -l print -r -d 'One-shot prompt to execute headlessly'
-complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l mode -x -a 'tui repl print json rpc' -d 'Execution mode'
+complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l mode -x -a 'tui repl print json rpc acp' -d 'Execution mode'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l theme -x -a 'dark light' -d 'TUI color theme'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l turn-mode -x -a 'agent ask plan' -d 'Turn mode'
-complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l effort -x -a 'low medium high' -d 'Reasoning effort level'
+complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l effort -x -a 'off low medium high max' -d 'Reasoning effort level'
+complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l sandbox -x -a 'off read-only workspace-write workspace-offline' -d 'OS shell command sandbox mode'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l no-redact -d 'Disable automatic secret redaction'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -s y -l yes -d 'Auto-approve all tool calls without prompting'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l worktree -d 'Run inside an isolated temporary git worktree'
@@ -340,6 +347,7 @@ complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" 
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -a doctor -d 'Check local environment, configuration, and providers'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -a models -d 'List available models for the active provider'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -a completions -d 'Generate shell completion scripts'
+complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -a acp -d 'Run as an Agent Client Protocol (ACP) v1 stdio server'
 
 # Subcommand options and actions
 complete -c perturn -n '__fish_seen_subcommand_from login' -l url -r -d 'Team URL'
@@ -399,15 +407,17 @@ Register-ArgumentCompleter -Native -CommandName perturn -ScriptBlock {
         @{ Name = 'doctor';      Tip = 'Check local environment, configuration, and providers' }
         @{ Name = 'models';      Tip = 'List available models for the active provider' }
         @{ Name = 'completions'; Tip = 'Generate shell completion scripts' }
+        @{ Name = 'acp';         Tip = 'Run as an Agent Client Protocol (ACP) v1 stdio server' }
     )
 
     $topFlags = @(
         @{ Name = '--print';          Tip = 'One-shot prompt to execute headlessly' }
         @{ Name = '-p';               Tip = 'One-shot prompt to execute headlessly' }
-        @{ Name = '--mode';           Tip = 'Execution mode (tui, repl, print, json, rpc)' }
+        @{ Name = '--mode';           Tip = 'Execution mode (tui, repl, print, json, rpc, acp)' }
         @{ Name = '--theme';          Tip = 'TUI color theme (dark, light)' }
         @{ Name = '--turn-mode';      Tip = 'Turn mode (agent, ask, plan)' }
-        @{ Name = '--effort';         Tip = 'Reasoning effort level (low, medium, high)' }
+        @{ Name = '--effort';         Tip = 'Reasoning effort level (off, low, medium, high, max)' }
+        @{ Name = '--sandbox';        Tip = 'OS shell command sandbox mode (off, read-only, workspace-write, workspace-offline)' }
         @{ Name = '--no-redact';      Tip = 'Disable automatic secret redaction' }
         @{ Name = '--yes';            Tip = 'Auto-approve all tool calls without prompting' }
         @{ Name = '-y';               Tip = 'Auto-approve all tool calls without prompting' }
@@ -431,10 +441,11 @@ Register-ArgumentCompleter -Native -CommandName perturn -ScriptBlock {
     }
 
     $valueChoices = @{
-        '--mode'      = @('tui', 'repl', 'print', 'json', 'rpc')
+        '--mode'      = @('tui', 'repl', 'print', 'json', 'rpc', 'acp')
         '--theme'     = @('dark', 'light')
         '--turn-mode' = @('agent', 'ask', 'plan')
-        '--effort'    = @('low', 'medium', 'high')
+        '--effort'    = @('off', 'low', 'medium', 'high', 'max')
+        '--sandbox'   = @('off', 'read-only', 'workspace-write', 'workspace-offline')
         '--provider'  = @('perturn', 'openai', 'anthropic', 'gemini', 'openrouter', 'ollama')
     }
 
@@ -469,6 +480,7 @@ Register-ArgumentCompleter -Native -CommandName perturn -ScriptBlock {
         'doctor'      = @('--help')
         'models'      = @('-f', '--filter', '--json', '--help')
         'completions' = @('bash', 'zsh', 'fish', 'powershell', '--help')
+        'acp'         = @('--help')
     }
 
     if ($activeSubcmd -and $subcmdOptions.ContainsKey($activeSubcmd)) {
@@ -506,6 +518,7 @@ mod tests {
         "doctor",
         "models",
         "completions",
+        "acp",
     ];
 
     const EXPECTED_TOP_FLAGS: &[&str] = &[
@@ -514,6 +527,7 @@ mod tests {
         "--theme",
         "--turn-mode",
         "--effort",
+        "--sandbox",
         "--no-redact",
         "--yes",
         "--worktree",
@@ -590,5 +604,9 @@ mod tests {
                 );
             }
         }
+
+        let ps = generate_completion_script(CompletionShell::Powershell);
+        assert!(ps.contains("'--mode'      = @('tui', 'repl', 'print', 'json', 'rpc', 'acp')"));
+        assert!(ps.contains("'acp'         = @('--help')"));
     }
 }

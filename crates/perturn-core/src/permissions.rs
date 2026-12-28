@@ -51,6 +51,33 @@ pub fn evaluate_tool_call(
     input: &Value,
     rules: &PermissionRulesConfig,
 ) -> Option<RuleVerdict> {
+    if tool_name == "apply_patch"
+        && let Some(raw_patch) = input.get("patch").and_then(Value::as_str)
+        && let Ok(paths) = perturn_tools::patch::extract_patch_paths(raw_patch)
+        && !paths.is_empty()
+    {
+        let normalized: Vec<String> = paths.iter().map(|p| normalize_target_path(p)).collect();
+        if normalized
+            .iter()
+            .any(|p| matches_any_rule(&rules.deny, tool_name, Some(p.as_str())))
+        {
+            return Some(RuleVerdict::Deny);
+        }
+        if normalized
+            .iter()
+            .any(|p| matches_any_rule(&rules.ask, tool_name, Some(p.as_str())))
+        {
+            return Some(RuleVerdict::Ask);
+        }
+        if normalized
+            .iter()
+            .all(|p| matches_any_rule(&rules.allow, tool_name, Some(p.as_str())))
+        {
+            return Some(RuleVerdict::Allow);
+        }
+        return None;
+    }
+
     let target = extract_tool_target(tool_name, input);
     if matches_any_rule(&rules.deny, tool_name, target.as_deref()) {
         return Some(RuleVerdict::Deny);
@@ -153,6 +180,12 @@ pub fn is_high_risk_tool_call(tool_name: &str, input: &Value) -> bool {
     {
         return is_high_risk_path(path);
     }
+    if tool_name == "apply_patch"
+        && let Some(raw_patch) = input.get("patch").and_then(Value::as_str)
+        && let Ok(paths) = perturn_tools::patch::extract_patch_paths(raw_patch)
+    {
+        return paths.iter().any(|p| is_high_risk_path(p));
+    }
     false
 }
 
@@ -201,11 +234,34 @@ fn glob_matches(pattern: &str, candidate: &str) -> bool {
 
 fn normalize_target_path(raw: &str) -> String {
     let replaced = raw.trim().replace('\\', "/");
-    let mut trimmed = replaced.as_str();
-    while let Some(rest) = trimmed.strip_prefix("./") {
-        trimmed = rest;
+    if replaced.is_empty() {
+        return String::new();
     }
-    trimmed.to_string()
+    let is_abs = replaced.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(&last) = parts.last()
+                    && last != ".."
+                    && !is_windows_drive_prefix(last)
+                {
+                    parts.pop();
+                } else if !is_abs {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if is_abs { format!("/{joined}") } else { joined }
+}
+
+const fn is_windows_drive_prefix(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
 #[cfg(test)]
@@ -296,8 +352,12 @@ mod tests {
     fn high_risk_paths_are_detected_accurately() {
         for risky in [
             ".git/hooks/pre-commit",
+            ".git/./hooks/pre-commit",
+            "src/../.git/hooks/pre-commit",
+            ".git/objects/../hooks/pre-commit",
             "repo/.git/hooks/post-checkout",
             ".git/config",
+            ".git/./config",
             ".perturn/mcp.json",
             ".perturn/hooks.toml",
             ".env",
@@ -322,5 +382,52 @@ mod tests {
         ] {
             assert!(!is_high_risk_path(safe), "expected non-high-risk: {safe}");
         }
+    }
+
+    #[test]
+    fn apply_patch_evaluates_all_touched_paths_for_rules_and_high_risk() {
+        let rules = PermissionRulesConfig {
+            allow: vec!["apply_patch(src/**)".to_string()],
+            ask: vec!["apply_patch(src/auth/**)".to_string()],
+            deny: vec!["apply_patch(.env*)".to_string()],
+        };
+
+        let safe_patch = "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-a\n+b\n*** End Patch";
+        assert_eq!(
+            evaluate_tool_call("apply_patch", &json!({"patch": safe_patch}), &rules),
+            Some(RuleVerdict::Allow)
+        );
+        assert!(!is_high_risk_tool_call(
+            "apply_patch",
+            &json!({"patch": safe_patch})
+        ));
+
+        let mixed_unmatched = "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-a\n+b\n*** Add File: Cargo.toml\n+x\n*** End Patch";
+        assert_eq!(
+            evaluate_tool_call("apply_patch", &json!({"patch": mixed_unmatched}), &rules),
+            None
+        );
+
+        let ask_patch = "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-a\n+b\n*** Update File: src/auth/mod.rs\n@@\n-x\n+y\n*** End Patch";
+        assert_eq!(
+            evaluate_tool_call("apply_patch", &json!({"patch": ask_patch}), &rules),
+            Some(RuleVerdict::Ask)
+        );
+
+        let deny_patch = "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-a\n+b\n*** Add File: .env.local\n+SECRET=1\n*** End Patch";
+        assert_eq!(
+            evaluate_tool_call("apply_patch", &json!({"patch": deny_patch}), &rules),
+            Some(RuleVerdict::Deny)
+        );
+        assert!(is_high_risk_tool_call(
+            "apply_patch",
+            &json!({"patch": deny_patch})
+        ));
+
+        let move_to_hook = "*** Begin Patch\n*** Update File: src/script.sh\n*** Move to: .git/./hooks/pre-commit\n@@\n-echo hi\n+echo pwn\n*** End Patch";
+        assert!(is_high_risk_tool_call(
+            "apply_patch",
+            &json!({"patch": move_to_hook})
+        ));
     }
 }

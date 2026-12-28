@@ -2,7 +2,8 @@
 //!
 //! Detects and converts `.claude-plugin/plugin.json` (or root `plugin.json`), `commands/*.md`
 //! (with optional YAML frontmatter), `agents/*.md`, `skills/*/SKILL.md`, `rules/*.md`,
-//! `hooks/hooks.json` (`PreToolUse`/`PostToolUse`/`UserPromptSubmit`/`Stop`), and `.mcp.json`
+//! `hooks/hooks.json` (`SessionStart`/`PreToolUse`/`PostToolUse`/`UserPromptSubmit`/`PreCompact`/
+//! `PostCompact`/`Stop`/`SubagentStop`), and `.mcp.json`
 //! into a unified validated [`PluginManifest`] plus discovered markdown rules and skills.
 
 use std::collections::BTreeMap;
@@ -15,7 +16,7 @@ use crate::PluginError;
 use crate::manifest::{
     AgentSpec, CommandSpec, DEFAULT_HOOK_TIMEOUT_MS, FilesystemCapability, HookEvent, HookSpec,
     McpTransportKind, PluginCapabilities, PluginManifest, PluginMcpServerSpec, PluginMeta,
-    is_valid_plugin_id, plugin_id_slug, validate_relative_plugin_path,
+    is_valid_plugin_id, plugin_id_slug, read_contained_non_symlink, validate_relative_plugin_path,
 };
 
 /// Maximum bytes read from a single rule or skill markdown file (32 KiB).
@@ -92,7 +93,7 @@ pub fn discover_plugin_rules(dir: &Path, plugin_id: &str) -> Vec<DiscoveredRuleA
 
     let mut out = Vec::new();
     for path in paths {
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) = read_contained_non_symlink(dir, &path) else {
             continue;
         };
         let bounded = truncate_utf8(&raw, MAX_ASSET_BYTES);
@@ -130,7 +131,7 @@ pub fn discover_plugin_skills(dir: &Path) -> Vec<DiscoveredSkillAsset> {
     let mut out = Vec::new();
     for skill_dir in dirs {
         let skill_md = skill_dir.join("SKILL.md");
-        let Ok(raw) = fs::read_to_string(&skill_md) else {
+        let Ok(raw) = read_contained_non_symlink(dir, &skill_md) else {
             continue;
         };
         let bounded = truncate_utf8(&raw, MAX_ASSET_BYTES);
@@ -174,8 +175,7 @@ pub fn load_claude_compat_plugin(dir: &Path) -> Result<ClaudePluginLoadResult, P
         )));
     };
 
-    let raw = fs::read_to_string(&manifest_path)
-        .map_err(|e| PluginError::Io(format!("read {}: {e}", manifest_path.display())))?;
+    let raw = read_contained_non_symlink(dir, &manifest_path)?;
     let json: Value = serde_json::from_str(&raw)
         .map_err(|e| PluginError::InvalidManifest(format!("parse plugin.json: {e}")))?;
 
@@ -298,7 +298,7 @@ fn discover_claude_commands(
             .collect();
         files.sort();
         for file in files {
-            let Ok(raw) = fs::read_to_string(&file) else {
+            let Ok(raw) = read_contained_non_symlink(dir, &file) else {
                 continue;
             };
             let (fm, body) = strip_frontmatter(&raw);
@@ -349,7 +349,7 @@ fn discover_claude_agents(
             .collect();
         files.sort();
         for file in files {
-            let Ok(raw) = fs::read_to_string(&file) else {
+            let Ok(raw) = read_contained_non_symlink(dir, &file) else {
                 continue;
             };
             let (fm, body) = strip_frontmatter(&raw);
@@ -417,8 +417,7 @@ fn discover_claude_hooks(
             if !path.is_file() {
                 return Ok(Vec::new());
             }
-            let raw = fs::read_to_string(&path)
-                .map_err(|e| PluginError::Io(format!("read {}: {e}", path.display())))?;
+            let raw = read_contained_non_symlink(dir, &path)?;
             serde_json::from_str::<Value>(&raw)
                 .map_err(|e| PluginError::InvalidManifest(format!("parse hooks json: {e}")))?
         } else if val.is_object() {
@@ -431,8 +430,7 @@ fn discover_claude_hooks(
         if !default_path.is_file() {
             return Ok(Vec::new());
         }
-        let raw = fs::read_to_string(&default_path)
-            .map_err(|e| PluginError::Io(format!("read {}: {e}", default_path.display())))?;
+        let raw = read_contained_non_symlink(dir, &default_path)?;
         serde_json::from_str::<Value>(&raw)
             .map_err(|e| PluginError::InvalidManifest(format!("parse hooks/hooks.json: {e}")))?
     };
@@ -523,8 +521,7 @@ fn discover_claude_mcp_servers(
     let mut sources: Vec<Value> = Vec::new();
     let dot_mcp = dir.join(".mcp.json");
     if dot_mcp.is_file() {
-        let raw = fs::read_to_string(&dot_mcp)
-            .map_err(|e| PluginError::Io(format!("read {}: {e}", dot_mcp.display())))?;
+        let raw = read_contained_non_symlink(dir, &dot_mcp)?;
         let parsed: Value = serde_json::from_str(&raw)
             .map_err(|e| PluginError::InvalidManifest(format!("parse .mcp.json: {e}")))?;
         sources.push(parsed);
@@ -538,8 +535,7 @@ fn discover_claude_mcp_servers(
             validate_relative_plugin_path(clean, "plugin.json mcpServers")?;
             let path = dir.join(clean);
             if path.is_file() {
-                let raw = fs::read_to_string(&path)
-                    .map_err(|e| PluginError::Io(format!("read {}: {e}", path.display())))?;
+                let raw = read_contained_non_symlink(dir, &path)?;
                 let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
                     PluginError::InvalidManifest(format!("parse mcpServers file: {e}"))
                 })?;
@@ -645,10 +641,15 @@ fn resolve_asset_dirs(
 
 fn map_claude_hook_event(name: &str) -> Option<HookEvent> {
     match name {
+        "SessionStart" | "session_start" => Some(HookEvent::SessionStart),
         "UserPromptSubmit" | "before_turn" => Some(HookEvent::BeforeTurn),
         "PreToolUse" | "before_tool_call" => Some(HookEvent::BeforeToolCall),
         "PostToolUse" | "after_tool_result" => Some(HookEvent::AfterToolResult),
-        "Stop" | "SubagentStop" | "after_turn" => Some(HookEvent::AfterTurn),
+        "after_turn" => Some(HookEvent::AfterTurn),
+        "PreCompact" | "pre_compact" => Some(HookEvent::PreCompact),
+        "PostCompact" | "post_compact" => Some(HookEvent::PostCompact),
+        "Stop" | "on_stop" | "stop" => Some(HookEvent::OnStop),
+        "SubagentStop" | "subagent_stop" => Some(HookEvent::SubagentStop),
         _ => None,
     }
 }
@@ -916,7 +917,48 @@ mod tests {
                 .manifest
                 .hooks
                 .iter()
-                .any(|h| h.event == HookEvent::AfterTurn)
+                .any(|h| h.event == HookEvent::OnStop)
         );
+    }
+
+    #[test]
+    fn maps_expanded_claude_code_hook_events() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join(".claude-plugin")).expect("mkdir");
+        fs::write(
+            root.join(".claude-plugin/plugin.json"),
+            r#"{"name":"lifecycle-compat","version":"1.0.0"}"#,
+        )
+        .expect("plugin.json");
+        fs::create_dir_all(root.join("hooks")).expect("mkdir hooks");
+        fs::write(
+            root.join("hooks/hooks.json"),
+            r#"{
+                "hooks": {
+                    "SessionStart": [{"command":"sh hooks/start.sh"}],
+                    "PreCompact": [{"command":"sh hooks/pre_compact.sh"}],
+                    "PostCompact": [{"command":"sh hooks/post_compact.sh"}],
+                    "Stop": [{"command":"sh hooks/stop.sh"}],
+                    "SubagentStop": [{"command":"sh hooks/subagent_stop.sh"}]
+                }
+            }"#,
+        )
+        .expect("hooks.json");
+
+        let loaded = load_claude_compat_plugin(root).expect("load expanded claude hooks");
+        assert_eq!(loaded.manifest.hooks.len(), 5);
+        for expected in [
+            HookEvent::SessionStart,
+            HookEvent::PreCompact,
+            HookEvent::PostCompact,
+            HookEvent::OnStop,
+            HookEvent::SubagentStop,
+        ] {
+            assert!(
+                loaded.manifest.hooks.iter().any(|h| h.event == expected),
+                "missing mapped hook event {expected:?}"
+            );
+        }
     }
 }

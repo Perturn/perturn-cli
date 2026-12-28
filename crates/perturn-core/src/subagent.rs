@@ -5,7 +5,7 @@
 //! Perturn `X-Omp-Subagent*` router headers, and resumable `subagent:<uuid>` handles).
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,14 +15,20 @@ use perturn_auth::ApprovalPolicy;
 use perturn_llm::LlmProvider;
 use perturn_protocol::{AgentEvent, SubagentStatus, TurnMode, WireProtocol};
 use perturn_session::SqliteSessionStore;
-use perturn_tools::{Tool, ToolContext, ToolError, ToolOutput, ToolRegistry, ToolSpec};
+use perturn_tools::{
+    SandboxMode, Tool, ToolContext, ToolError, ToolOutput, ToolRegistry, ToolSpec,
+};
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::agent::{AgentSession, SessionOptions};
+use crate::approval::ApprovalOverrideResolver;
 use crate::headers::SubagentHeaderMeta;
+use crate::hooks::HookRegistry;
+use crate::permissions::PermissionRulesConfig;
+use crate::redact::SecretRedactor;
 
 /// Default maximum concurrent subagents in a `tasks` fan-out batch.
 pub const DEFAULT_MAX_CONCURRENT_SUBAGENTS: usize = 4;
@@ -43,6 +49,12 @@ pub struct SubagentRuntime {
     store: Arc<SqliteSessionStore>,
     max_concurrent: usize,
     events_tx: Mutex<Option<mpsc::UnboundedSender<AgentEvent>>>,
+    hooks: Option<HookRegistry>,
+    sandbox_mode: Mutex<SandboxMode>,
+    permission_rules: Mutex<PermissionRulesConfig>,
+    redactor: Mutex<Option<SecretRedactor>>,
+    approval_policy: Mutex<ApprovalPolicy>,
+    approval_override: Mutex<Option<ApprovalOverrideResolver>>,
 }
 
 /// Parameters for launching or resuming one subagent task.
@@ -91,6 +103,54 @@ impl SubagentRuntime {
             store,
             max_concurrent: DEFAULT_MAX_CONCURRENT_SUBAGENTS,
             events_tx: Mutex::new(None),
+            hooks: None,
+            sandbox_mode: Mutex::new(SandboxMode::Off),
+            permission_rules: Mutex::new(PermissionRulesConfig::default()),
+            redactor: Mutex::new(None),
+            approval_policy: Mutex::new(ApprovalPolicy::AutoRead),
+            approval_override: Mutex::new(None),
+        }
+    }
+
+    #[must_use]
+    pub fn with_hooks(mut self, hooks: HookRegistry) -> Self {
+        self.hooks = Some(hooks);
+        self
+    }
+
+    #[must_use]
+    pub fn with_approval_policy(self, policy: ApprovalPolicy) -> Self {
+        self.set_approval_policy(policy);
+        self
+    }
+
+    pub fn set_approval_policy(&self, policy: ApprovalPolicy) {
+        if let Ok(mut guard) = self.approval_policy.lock() {
+            *guard = policy;
+        }
+    }
+
+    pub fn set_sandbox_mode(&self, mode: SandboxMode) {
+        if let Ok(mut guard) = self.sandbox_mode.lock() {
+            *guard = mode;
+        }
+    }
+
+    pub fn set_permission_rules(&self, rules: PermissionRulesConfig) {
+        if let Ok(mut guard) = self.permission_rules.lock() {
+            *guard = rules;
+        }
+    }
+
+    pub fn set_redactor(&self, redactor: Option<SecretRedactor>) {
+        if let Ok(mut guard) = self.redactor.lock() {
+            *guard = redactor;
+        }
+    }
+
+    pub fn set_approval_override(&self, resolver: Option<ApprovalOverrideResolver>) {
+        if let Ok(mut guard) = self.approval_override.lock() {
+            *guard = resolver;
         }
     }
 
@@ -146,7 +206,25 @@ impl SubagentRuntime {
         let session_id = if let Some(ref handle) = spec.resume {
             match parse_subagent_handle(handle) {
                 Ok(id) => match self.store.get_session(id) {
-                    Ok(Some(existing)) if existing.workspace_path == workspace_str => id,
+                    Ok(Some(existing))
+                        if existing.is_subagent
+                            && subagent_workspaces_match(
+                                &self.workspace,
+                                Path::new(&existing.workspace_path),
+                            ) =>
+                    {
+                        id
+                    }
+                    Ok(Some(existing)) if !existing.is_subagent => {
+                        return SubagentResult {
+                            subagent_id: id,
+                            label: spec.label,
+                            reply: format!(
+                                "cannot resume {handle}: session is not a subagent session"
+                            ),
+                            is_error: true,
+                        };
+                    }
                     Ok(Some(_)) => {
                         return SubagentResult {
                             subagent_id: id,
@@ -219,6 +297,11 @@ impl SubagentRuntime {
             TurnMode::Agent
         };
 
+        let parent_policy = self
+            .approval_policy
+            .lock()
+            .map_or(ApprovalPolicy::AutoRead, |g| *g);
+
         let mut child_session = match AgentSession::open(
             SessionOptions {
                 workspace: self.workspace.clone(),
@@ -226,11 +309,7 @@ impl SubagentRuntime {
                 provider: self.provider.clone(),
                 wire: self.wire,
                 model,
-                approval_policy: if spec.read_only {
-                    ApprovalPolicy::FullAuto
-                } else {
-                    ApprovalPolicy::AutoRead
-                },
+                approval_policy: parent_policy,
                 max_steps_per_turn: spec.max_steps.clamp(1, MAX_SUBAGENT_STEPS),
                 headless: true,
                 system_prompt_extra: Some(format!(
@@ -253,45 +332,92 @@ impl SubagentRuntime {
         ) {
             Ok(s) => s,
             Err(e) => {
+                let reply = format!("failed to start subagent: {e}");
                 self.emit_progress(
                     &handle_str,
                     &spec.label,
                     SubagentStatus::Error,
                     &e.to_string(),
                 );
+                if let Some(hooks) = &self.hooks {
+                    let summary: String = reply.chars().take(240).collect();
+                    hooks
+                        .run_subagent_stop(&handle_str, &spec.label, false, &summary)
+                        .await;
+                }
                 return SubagentResult {
                     subagent_id: session_id,
                     label: spec.label,
-                    reply: format!("failed to start subagent: {e}"),
+                    reply,
                     is_error: true,
                 };
             }
         };
+
+        let sandbox_mode = self.sandbox_mode.lock().map_or(SandboxMode::Off, |g| *g);
+        child_session.set_sandbox_mode(sandbox_mode);
+        if let Ok(guard) = self.permission_rules.lock() {
+            child_session.set_permission_rules(guard.clone());
+        }
+        if let Ok(guard) = self.redactor.lock()
+            && let Some(ref redactor) = *guard
+        {
+            child_session.set_redactor(redactor.clone());
+        }
+        if let Ok(guard) = self.approval_override.lock()
+            && let Some(ref resolver) = *guard
+        {
+            child_session.set_approval_override(Arc::clone(resolver));
+        }
+        if let Some(ref hooks) = self.hooks {
+            child_session.attach_hooks(hooks.clone());
+        }
 
         let (child_tx, mut child_rx) = mpsc::unbounded_channel();
         let rt_clone = Arc::clone(self);
         let label_clone = spec.label.clone();
         let handle_clone = handle_str.clone();
         let forwarder = tokio::spawn(async move {
+            let mut saw_aborted = false;
             while let Some(ev) = child_rx.recv().await {
-                if let AgentEvent::ToolStarted { summary, .. } = ev {
-                    rt_clone.emit_progress(
-                        &handle_clone,
-                        &label_clone,
-                        SubagentStatus::Running,
-                        &summary,
-                    );
+                match ev {
+                    AgentEvent::ToolStarted { summary, .. } => {
+                        rt_clone.emit_progress(
+                            &handle_clone,
+                            &label_clone,
+                            SubagentStatus::Running,
+                            &summary,
+                        );
+                    }
+                    AgentEvent::TurnSettled { aborted: true, .. } => {
+                        saw_aborted = true;
+                    }
+                    _ => {}
                 }
             }
+            saw_aborted
         });
 
         let child_cancel = parent_cancel.child_token();
-        let run_fut = child_session.run_turn(&spec.prompt, child_mode, child_cancel, &child_tx);
+        let run_fut =
+            child_session.run_turn(&spec.prompt, child_mode, child_cancel.clone(), &child_tx);
         let outcome = tokio::time::timeout(DEFAULT_SUBAGENT_TIMEOUT, run_fut).await;
+        if outcome.is_err() {
+            child_cancel.cancel();
+        }
         drop(child_tx);
-        let _ = forwarder.await;
+        let saw_aborted = forwarder.await.unwrap_or(false);
 
-        match outcome {
+        let result = match outcome {
+            Ok(Ok(_)) if saw_aborted || child_cancel.is_cancelled() => {
+                self.emit_progress(&handle_str, &spec.label, SubagentStatus::Aborted, "aborted");
+                SubagentResult {
+                    subagent_id: session_id,
+                    label: spec.label,
+                    reply: "subagent aborted".to_string(),
+                    is_error: true,
+                }
+            }
             Ok(Ok(reply)) => {
                 let detail = if reply.is_empty() {
                     "completed".to_string()
@@ -347,7 +473,14 @@ impl SubagentRuntime {
                     is_error: true,
                 }
             }
+        };
+        if let Some(hooks) = &self.hooks {
+            let summary: String = result.reply.chars().take(240).collect();
+            hooks
+                .run_subagent_stop(&handle_str, &result.label, !result.is_error, &summary)
+                .await;
         }
+        result
     }
 
     fn build_child_tools(
@@ -414,7 +547,7 @@ impl Tool for TaskTool {
 
     async fn execute(&self, input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let mut spec = parse_subagent_spec(&input)?;
-        if matches!(ctx.turn_mode, TurnMode::Ask) {
+        if !matches!(ctx.turn_mode, TurnMode::Agent) {
             spec.read_only = true;
         }
         let res = self.runtime.run_one(spec, ctx.cancel.clone()).await;
@@ -488,7 +621,7 @@ impl Tool for TasksTool {
         let mut specs = Vec::with_capacity(arr.len());
         for item in arr {
             let mut spec = parse_subagent_spec(item)?;
-            if matches!(ctx.turn_mode, TurnMode::Ask) {
+            if !matches!(ctx.turn_mode, TurnMode::Agent) {
                 spec.read_only = true;
             }
             specs.push(spec);
@@ -582,6 +715,13 @@ fn parse_subagent_spec(input: &Value) -> Result<SubagentSpec, ToolError> {
         resume,
         max_steps,
     })
+}
+
+fn subagent_workspaces_match(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a.to_string_lossy() == b.to_string_lossy(),
+    }
 }
 
 fn parse_subagent_handle(raw: &str) -> Result<Uuid, String> {

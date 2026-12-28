@@ -17,12 +17,26 @@ use crate::sse::{SseEvent, SseParser};
 use crate::{LlmError, LlmProvider, LlmRequest, ProviderPolicy, StreamEvent};
 
 /// How authentication is sent on the wire for an endpoint.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AuthScheme {
     Bearer(String),
     AnthropicApiKey(String),
     GoogleApiKey(String),
     None,
+}
+
+impl std::fmt::Debug for AuthScheme {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bearer(_) => f.debug_tuple("Bearer").field(&"[REDACTED]").finish(),
+            Self::AnthropicApiKey(_) => f
+                .debug_tuple("AnthropicApiKey")
+                .field(&"[REDACTED]")
+                .finish(),
+            Self::GoogleApiKey(_) => f.debug_tuple("GoogleApiKey").field(&"[REDACTED]").finish(),
+            Self::None => f.write_str("None"),
+        }
+    }
 }
 
 /// Resolved provider target for one LLM call.
@@ -57,23 +71,24 @@ impl HttpLlmClient {
         self
     }
 
-    fn target_url(&self, req: &LlmRequest) -> String {
+    fn target_url(&self, req: &LlmRequest) -> Result<String, LlmError> {
         let base = self.endpoint.base_url.trim_end_matches('/');
         match req.wire {
-            WireProtocol::OpenAiChat => format!("{base}/chat/completions"),
+            WireProtocol::OpenAiChat => Ok(format!("{base}/chat/completions")),
             WireProtocol::AnthropicMessages => {
                 if base.ends_with("/v1") {
-                    format!("{base}/messages")
+                    Ok(format!("{base}/messages"))
                 } else {
-                    format!("{base}/v1/messages")
+                    Ok(format!("{base}/v1/messages"))
                 }
             }
-            WireProtocol::OpenAiResponses => format!("{base}/responses"),
+            WireProtocol::OpenAiResponses => Ok(format!("{base}/responses")),
             WireProtocol::GeminiNative => {
-                format!(
+                validate_gemini_model(&req.model)?;
+                Ok(format!(
                     "{base}/v1beta/models/{}:streamGenerateContent?alt=sse",
                     req.model
-                )
+                ))
             }
         }
     }
@@ -88,7 +103,7 @@ impl HttpLlmClient {
     }
 
     async fn send_with_retries(&self, req: &LlmRequest) -> Result<reqwest::Response, LlmError> {
-        let url = self.target_url(req);
+        let url = self.target_url(req)?;
         let body = Self::request_body(req);
 
         for attempt in 0..=self.max_retries {
@@ -127,13 +142,14 @@ impl HttpLlmClient {
                     let status = res.status().as_u16();
                     let retryable = matches!(status, 429 | 500 | 502 | 503 | 504 | 529);
                     let msg = res.text().await.unwrap_or_default();
-                    let trimmed = msg.trim();
-                    let summary = if trimmed.len() > 300 {
-                        format!("{}...", &trimmed[..297])
-                    } else if trimmed.is_empty() {
+                    let scrubbed = scrub_error_secrets(msg.trim());
+                    let summary = if scrubbed.chars().count() > 300 {
+                        let prefix: String = scrubbed.chars().take(297).collect();
+                        format!("{prefix}...")
+                    } else if scrubbed.is_empty() {
                         format!("HTTP {status}")
                     } else {
-                        trimmed.to_string()
+                        scrubbed
                     };
                     if retryable && attempt < self.max_retries {
                         let backoff_ms = 500u64 * (1u64 << attempt.min(4));
@@ -152,7 +168,7 @@ impl HttpLlmClient {
                         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                         continue;
                     }
-                    return Err(LlmError::Transport(err.to_string()));
+                    return Err(LlmError::Transport(scrub_error_secrets(&err.to_string())));
                 }
             }
         }
@@ -201,6 +217,7 @@ impl WireDecoder {
 
 #[async_trait]
 impl LlmProvider for HttpLlmClient {
+    #[allow(clippy::too_many_lines)]
     async fn stream(
         &self,
         req: &LlmRequest,
@@ -263,7 +280,11 @@ impl LlmProvider for HttpLlmClient {
                         }
                     }
                     Err(err) => {
-                        let _ = tx.send(Err(LlmError::Transport(err.to_string()))).await;
+                        let _ = tx
+                            .send(Err(LlmError::Transport(scrub_error_secrets(
+                                &err.to_string(),
+                            ))))
+                            .await;
                         return;
                     }
                 }
@@ -537,6 +558,104 @@ async fn fetch_perturn_router_decision(
     }
 }
 
+fn validate_gemini_model(model: &str) -> Result<(), LlmError> {
+    if model.is_empty()
+        || model.contains("..")
+        || model.contains('?')
+        || model.contains('#')
+        || model.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(LlmError::Transport(format!(
+            "invalid Gemini model identifier: '{}'",
+            scrub_error_secrets(model)
+        )));
+    }
+    Ok(())
+}
+
+/// Redacts common credential patterns (`Bearer <tok>`, `sk-...`, `amrt_...`, `amrs_...`,
+/// `amrr_...`, `amrctx_...`, `key=...`) from upstream HTTP error bodies and transport errors.
+pub fn scrub_error_secrets(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+
+    while i < raw.len() {
+        let rest = &raw[i..];
+        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+
+        if !prev_is_ident
+            && rest.len() > 6
+            && rest.as_bytes()[..6].eq_ignore_ascii_case(b"bearer")
+            && rest.as_bytes()[6].is_ascii_whitespace()
+        {
+            let mut ws_end = 6;
+            while ws_end < rest.len() && rest.as_bytes()[ws_end].is_ascii_whitespace() {
+                ws_end += 1;
+            }
+            let tok_end = scan_token_end(rest, ws_end, |c| {
+                !c.is_whitespace() && !matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '}' | ']')
+            });
+            if tok_end > ws_end {
+                out.push_str(&rest[..ws_end]);
+                out.push_str("[REDACTED]");
+                i += tok_end;
+                continue;
+            }
+        }
+
+        if !prev_is_ident
+            && let Some(prefix) = ["sk-", "amrt_", "amrs_", "amrr_", "amrctx_"]
+                .into_iter()
+                .find(|p| rest.starts_with(p))
+        {
+            let tok_end = scan_token_end(rest, prefix.len(), |c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
+            });
+            if tok_end > prefix.len() {
+                out.push_str("[REDACTED]");
+                i += tok_end;
+                continue;
+            }
+        }
+
+        if rest.len() > 4
+            && rest.as_bytes()[..4].eq_ignore_ascii_case(b"key=")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphabetic())
+        {
+            let val_end = scan_token_end(rest, 4, |c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '~' | '%' | '+' | '/')
+            });
+            if val_end > 4 {
+                out.push_str(&rest[..4]);
+                out.push_str("[REDACTED]");
+                i += val_end;
+                continue;
+            }
+        }
+
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn scan_token_end(s: &str, start: usize, pred: impl Fn(char) -> bool) -> usize {
+    let mut end = start;
+    for ch in s[start..].chars() {
+        if pred(ch) {
+            end += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    end
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -803,5 +922,91 @@ mod tests {
                 "openai/gpt-5.2-codex",
             ]
         );
+    }
+
+    #[test]
+    fn auth_scheme_debug_redacts_all_secrets() {
+        let cases = [
+            (
+                AuthScheme::Bearer("sk-super-secret-bearer".to_string()),
+                "sk-super-secret-bearer",
+            ),
+            (
+                AuthScheme::AnthropicApiKey("sk-ant-secret-key".to_string()),
+                "sk-ant-secret-key",
+            ),
+            (
+                AuthScheme::GoogleApiKey("AIzaSySecretGoogleKey".to_string()),
+                "AIzaSySecretGoogleKey",
+            ),
+        ];
+        for (scheme, secret) in cases {
+            let formatted = format!("{scheme:?}");
+            assert!(
+                !formatted.contains(secret),
+                "Debug output leaked secret: {formatted}"
+            );
+            assert!(
+                formatted.contains("[REDACTED]"),
+                "Debug output missing redaction marker: {formatted}"
+            );
+        }
+        assert_eq!(format!("{:?}", AuthScheme::None), "None");
+    }
+
+    #[test]
+    fn scrub_error_secrets_redacts_tokens_and_query_keys() {
+        let input = "HTTP 401 Authorization: Bearer my_jwt.token.val; invalid sk-proj-abc123_XYZ and amrt_live_999 and amrs_setup_111 at https://api.example/v1?alt=sse&key=AIzaSySecret123 (task-manager ok)";
+        let scrubbed = scrub_error_secrets(input);
+        assert!(!scrubbed.contains("my_jwt.token.val"));
+        assert!(!scrubbed.contains("sk-proj-abc123_XYZ"));
+        assert!(!scrubbed.contains("amrt_live_999"));
+        assert!(!scrubbed.contains("amrs_setup_111"));
+        assert!(!scrubbed.contains("AIzaSySecret123"));
+        assert!(scrubbed.contains("Bearer [REDACTED]"));
+        assert!(scrubbed.contains("key=[REDACTED]"));
+        assert!(scrubbed.contains("task-manager ok"));
+    }
+
+    #[tokio::test]
+    async fn gemini_rejects_malformed_model_slugs_before_network() {
+        let client = HttpLlmClient::new(
+            test_http(),
+            ProviderEndpoint {
+                base_url: "http://127.0.0.1:1".to_string(),
+                auth: AuthScheme::GoogleApiKey("AIzaSyTestSecret".to_string()),
+            },
+            ProviderPolicy::AllowAll,
+        );
+        for bad_model in [
+            "",
+            "../admin",
+            "gemini-2.5-pro?key=evil",
+            "gemini-2.5-pro#frag",
+            "gemini 2.5 pro",
+            "gemini\n2.5",
+        ] {
+            let req = LlmRequest {
+                provider: "gemini".to_string(),
+                wire: WireProtocol::GeminiNative,
+                model: bad_model.to_string(),
+                system_prompt: String::new(),
+                messages: vec![],
+                tools: vec![],
+                max_tokens: None,
+                reasoning_effort: None,
+                extra_headers: BTreeMap::new(),
+            };
+            let err = client
+                .stream(&req)
+                .await
+                .expect_err("malformed Gemini model must be rejected");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("invalid Gemini model identifier"),
+                "unexpected error for `{bad_model:?}`: {msg}"
+            );
+            assert!(!msg.contains("evil"), "error leaked query key: {msg}");
+        }
     }
 }

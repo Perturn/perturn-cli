@@ -2,7 +2,7 @@
 //! enforcement, response size/timeout caps, and HTML-to-text cleanup.
 
 use std::fmt::Write as _;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::{Host, Url};
 
+use crate::sandbox::SandboxMode;
 use crate::truncate::{DEFAULT_MAX_OUTPUT_BYTES, bound_output};
 use crate::{Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
 
@@ -152,6 +153,7 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
 
 fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, _, _] = ip.octets();
+    let is_this_network = a == 0; // 0.0.0.0/8 ("this host on this network")
     let is_cgnat = a == 100 && (b & 0b1100_0000) == 64; // 100.64.0.0/10
     let is_benchmark = a == 198 && (b == 18 || b == 19); // 198.18.0.0/15
     let is_reserved = a >= 240; // 240.0.0.0/4
@@ -161,6 +163,7 @@ fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_unspecified()
         || ip.is_broadcast()
         || ip.is_multicast()
+        || is_this_network
         || is_cgnat
         || is_benchmark
         || is_reserved
@@ -177,36 +180,82 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
         let [c, d] = segs[7].to_be_bytes();
         return is_blocked_ipv4(Ipv4Addr::new(a, b, c, d));
     }
+    // NAT64 well-known prefix (`64:ff9b::/96`) and local-use prefix (`64:ff9b:1::/48`).
+    let is_nat64_well_known = segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0;
+    let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
     let first_seg = segs[0];
     let is_unique_local = (first_seg & 0xfe00) == 0xfc00; // fc00::/7
     let is_link_local = (first_seg & 0xffc0) == 0xfe80; // fe80::/10
-    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_unique_local || is_link_local
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_nat64_well_known
+        || is_nat64_local
+        || is_unique_local
+        || is_link_local
 }
 
-async fn verify_dns_not_private(url: &Url) -> Result<(), String> {
-    let Some(host) = url.host_str() else {
-        return Err("URL missing host".to_string());
-    };
+async fn verify_dns_not_private(url: &Url) -> Result<Vec<SocketAddr>, ToolError> {
     let port = url.port_or_known_default().unwrap_or(80);
-    let addrs = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?;
-    for addr in addrs {
-        if is_blocked_ip(addr.ip()) {
-            return Err(format!(
-                "SSRF guard blocked DNS resolution of '{host}' to private/local IP {}",
-                addr.ip()
-            ));
+    let Some(host) = url.host() else {
+        return Err(ToolError::InvalidInput("URL missing host".to_string()));
+    };
+    match host {
+        Host::Ipv4(ip) => {
+            if is_blocked_ipv4(ip) {
+                return Err(ToolError::Execution(format!(
+                    "SSRF guard blocked private/local IPv4 {ip}"
+                )));
+            }
+            Ok(vec![SocketAddr::new(IpAddr::V4(ip), port)])
+        }
+        Host::Ipv6(ip) => {
+            if is_blocked_ipv6(ip) {
+                return Err(ToolError::Execution(format!(
+                    "SSRF guard blocked private/local IPv6 {ip}"
+                )));
+            }
+            Ok(vec![SocketAddr::new(IpAddr::V6(ip), port)])
+        }
+        Host::Domain(domain) => {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
+                .await
+                .map_err(|e| {
+                    ToolError::Execution(format!("DNS resolution failed for '{domain}': {e}"))
+                })?
+                .collect();
+            if addrs.is_empty() {
+                return Err(ToolError::Execution(format!(
+                    "DNS resolution returned no addresses for '{domain}'"
+                )));
+            }
+            for addr in &addrs {
+                if is_blocked_ip(addr.ip()) {
+                    return Err(ToolError::Execution(format!(
+                        "SSRF guard blocked DNS resolution of '{domain}' to private/local IP {}",
+                        addr.ip()
+                    )));
+                }
+            }
+            Ok(addrs)
         }
     }
-    Ok(())
 }
 
-fn build_client() -> Result<Client, String> {
-    Client::builder()
+fn build_client_for_hop(url: &Url, validated_addrs: &[SocketAddr]) -> Result<Client, String> {
+    let mut builder = Client::builder()
         .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(USER_AGENT)
+        .user_agent(USER_AGENT);
+    if let Some(Host::Domain(domain)) = url.host() {
+        builder = builder.resolve_to_addrs(domain, validated_addrs);
+    }
+    builder
         .build()
         .map_err(|e| format!("build HTTP client: {e}"))
 }
@@ -215,11 +264,13 @@ async fn fetch_guarded_bytes(
     initial_url: Url,
     policy: &WebPolicy,
 ) -> Result<(Url, String, Vec<u8>), String> {
-    let client = build_client()?;
     let mut current = initial_url;
 
     for hop in 0..=MAX_REDIRECTS {
-        verify_dns_not_private(&current).await?;
+        let validated_addrs = verify_dns_not_private(&current)
+            .await
+            .map_err(|e| e.to_string())?;
+        let client = build_client_for_hop(&current, &validated_addrs)?;
         let mut resp = client
             .get(current.clone())
             .send()
@@ -580,7 +631,17 @@ impl Tool for WebFetchTool {
         }
     }
 
-    async fn execute(&self, input: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn execute(&self, input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        if matches!(
+            ctx.sandbox_mode,
+            SandboxMode::ReadOnly | SandboxMode::WorkspaceOffline
+        ) {
+            return Ok(ToolOutput::error(format!(
+                "web_fetch is disabled under sandbox mode '{}' (no outbound network access)",
+                ctx.sandbox_mode
+            )));
+        }
+
         let raw_url = input
             .get("url")
             .and_then(Value::as_str)
@@ -653,7 +714,16 @@ impl Tool for WebSearchTool {
         }
     }
 
-    async fn execute(&self, input: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn execute(&self, input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        if matches!(
+            ctx.sandbox_mode,
+            SandboxMode::ReadOnly | SandboxMode::WorkspaceOffline
+        ) {
+            return Ok(ToolOutput::error(format!(
+                "web_search is disabled under sandbox mode '{}' (no outbound network access)",
+                ctx.sandbox_mode
+            )));
+        }
         if self.policy.offline {
             return Ok(ToolOutput::error(
                 "web_search is disabled by offline policy",
@@ -726,6 +796,8 @@ mod tests {
         for blocked in [
             "http://127.0.0.1/",
             "http://127.0.0.1:8080/secret",
+            "http://0.0.0.1/",
+            "http://0.1.2.3/",
             "http://169.254.169.254/latest/meta-data/",
             "http://10.0.0.1/admin",
             "http://192.168.1.50/",
@@ -736,6 +808,8 @@ mod tests {
             "http://metadata.google.internal/",
             "http://[::1]/",
             "http://[::ffff:127.0.0.1]/",
+            "http://[64:ff9b::127.0.0.1]/",
+            "http://[64:ff9b:1::1]/",
             "http://[fe80::1]/",
             "file:///etc/passwd",
             "ftp://example.com/file",
@@ -804,5 +878,41 @@ mod tests {
         assert_eq!(parsed[0].url, "https://docs.rs/tokio");
         assert!(parsed[0].title.contains("Tokio"));
         assert_eq!(parsed[0].snippet, "An async runtime for Rust.");
+    }
+
+    #[tokio::test]
+    async fn web_tools_refuse_network_under_read_only_and_offline_sandbox() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base_ctx =
+            ToolContext::new(dir.path().to_path_buf(), perturn_protocol::TurnMode::Agent);
+
+        let fetch = WebFetchTool::new(WebPolicy::default());
+        let search = WebSearchTool::new(WebPolicy::default());
+
+        for mode in [SandboxMode::ReadOnly, SandboxMode::WorkspaceOffline] {
+            let ctx = base_ctx.with_sandbox_mode(mode);
+
+            let fetch_res = fetch
+                .execute(json!({"url": "https://example.com"}), &ctx)
+                .await
+                .expect("web_fetch result");
+            assert!(fetch_res.is_error, "web_fetch must fail in mode {mode}");
+            assert!(
+                format!("{:?}", fetch_res.content).contains("sandbox mode"),
+                "unexpected fetch output: {:?}",
+                fetch_res.content
+            );
+
+            let search_res = search
+                .execute(json!({"query": "rust"}), &ctx)
+                .await
+                .expect("web_search result");
+            assert!(search_res.is_error, "web_search must fail in mode {mode}");
+            assert!(
+                format!("{:?}", search_res.content).contains("sandbox mode"),
+                "unexpected search output: {:?}",
+                search_res.content
+            );
+        }
     }
 }

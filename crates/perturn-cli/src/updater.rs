@@ -18,6 +18,10 @@ use uuid::Uuid;
 pub const DEFAULT_REPO_SLUG: &str = "perturn/perturn-cli";
 /// Release checksum manifest filename expected alongside binary archives.
 pub const CHECKSUMS_FILENAME: &str = "SHA256SUMS.txt";
+/// Maximum permitted size for `SHA256SUMS.txt` checksum manifests (256 KiB).
+const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+/// Maximum permitted size for downloaded release archives (256 MiB).
+const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Supported prebuilt release targets for `perturn-cli`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -234,10 +238,10 @@ pub async fn download_and_verify(
                 manifest_resp.status()
             ));
         }
-        let manifest_text = manifest_resp
-            .text()
-            .await
-            .map_err(|err| format!("failed to read {CHECKSUMS_FILENAME} body: {err}"))?;
+        let manifest_bytes =
+            read_bounded_response(manifest_resp, MAX_MANIFEST_BYTES, CHECKSUMS_FILENAME).await?;
+        let manifest_text = String::from_utf8(manifest_bytes)
+            .map_err(|err| format!("failed to decode {CHECKSUMS_FILENAME} as UTF-8: {err}"))?;
 
         let expected_hex =
             parse_sha256sums(&manifest_text, &archive_filename).ok_or_else(|| {
@@ -256,10 +260,8 @@ pub async fn download_and_verify(
                 asset_resp.status()
             ));
         }
-        let archive_bytes = asset_resp
-            .bytes()
-            .await
-            .map_err(|err| format!("failed to read release archive bytes: {err}"))?;
+        let archive_bytes =
+            read_bounded_response(asset_resp, MAX_ARCHIVE_BYTES, "release archive").await?;
 
         verify_sha256(&archive_bytes, &expected_hex)?;
 
@@ -447,14 +449,62 @@ fn validate_repo_slug(slug: &str) -> Result<(), String> {
 }
 
 fn validate_download_url(url: &str) -> Result<(), String> {
-    if url.starts_with("https://")
-        || url.starts_with("http://127.0.0.1")
-        || url.starts_with("http://localhost")
-    {
-        Ok(())
-    } else {
-        Err(format!("refusing non-HTTPS release download URL: {url}"))
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|err| format!("invalid release download URL `{url}`: {err}"))?;
+    match parsed.scheme() {
+        "https" if parsed.host_str().is_some() => Ok(()),
+        "http" => {
+            let is_loopback = match parsed.host_str() {
+                Some("localhost") => true,
+                Some(host) => host
+                    .parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(|ip| ip == std::net::Ipv4Addr::LOCALHOST),
+                None => false,
+            };
+            if is_loopback {
+                Ok(())
+            } else {
+                Err(format!("refusing non-HTTPS release download URL: {url}"))
+            }
+        }
+        _ => Err(format!("refusing non-HTTPS release download URL: {url}")),
     }
+}
+
+async fn read_bounded_response(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if let Some(len) = resp.content_length()
+        && len > max_u64
+    {
+        return Err(format!(
+            "{label} exceeds maximum allowed size ({len} bytes > {max_bytes} bytes)"
+        ));
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes).min(1024 * 1024));
+    let mut buf = Vec::with_capacity(initial_cap);
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| format!("failed to read {label} bytes: {err}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "{label} exceeds maximum allowed size ({max_bytes} bytes)"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(buf)
 }
 
 fn filename_from_url(url: &str) -> Option<&str> {
@@ -564,8 +614,8 @@ pub fn apply_verified_archive(
 
 /// Safely replaces `target_exe` with `new_bin` using platform-appropriate swap semantics:
 ///
-/// - **Unix**: copies `new_bin` to a sibling `.perturn-update-new.<pid>`, sets `0755`, and
-///   atomically renames it over `target_exe`.
+/// - **Unix**: copies `new_bin` to a sibling `.perturn-update-new.<uuid>` opened with
+///   `create_new(true)` and mode `0755`, and atomically renames it over `target_exe`.
 /// - **Windows**: stages `new_bin` alongside `target_exe`, renames an existing `target_exe` to
 ///   `<exe>.old`, moves the staged binary into `target_exe`, and rolls back `<exe>.old` to
 ///   `target_exe` if the move fails.
@@ -612,23 +662,47 @@ fn replace_binary_platform(
     target_exe: &Path,
     target_parent: &Path,
 ) -> Result<AppliedUpdate, String> {
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
-    let staged_path = target_parent.join(format!(".perturn-update-new.{}", std::process::id()));
-    fs::copy(new_bin, &staged_path).map_err(|err| {
+    let staged_path = target_parent.join(format!(".perturn-update-new.{}", Uuid::new_v4()));
+    let mut src = File::open(new_bin).map_err(|err| {
         format!(
-            "failed to stage updated binary at {}: {err}",
-            staged_path.display()
+            "failed to open extracted binary {}: {err}",
+            new_bin.display()
         )
     })?;
+    let mut dst = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(&staged_path)
+        .map_err(|err| {
+            format!(
+                "failed to create staged binary at {}: {err}",
+                staged_path.display()
+            )
+        })?;
 
-    if let Err(err) = fs::set_permissions(&staged_path, fs::Permissions::from_mode(0o755)) {
+    if let Err(err) = io::copy(&mut src, &mut dst) {
+        drop(dst);
+        let _ = fs::remove_file(&staged_path);
+        return Err(format!(
+            "failed to stage updated binary at {}: {err}",
+            staged_path.display()
+        ));
+    }
+
+    if let Err(err) = dst.set_permissions(fs::Permissions::from_mode(0o755)) {
+        drop(dst);
         let _ = fs::remove_file(&staged_path);
         return Err(format!(
             "failed to mark updated binary executable at {}: {err}",
             staged_path.display()
         ));
     }
+    drop(dst);
 
     if let Err(err) = fs::rename(&staged_path, target_exe) {
         let _ = fs::remove_file(&staged_path);
@@ -825,7 +899,7 @@ fn locate_extracted_binary(extract_dir: &Path, binary_name: &str) -> Result<Path
     if let Ok(entries) = fs::read_dir(extract_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir()) {
                 let nested = path.join(binary_name);
                 if is_non_empty_regular_file(&nested) {
                     return Ok(nested);
@@ -856,9 +930,15 @@ fn create_private_temp_dir() -> Result<PathBuf, String> {
 }
 
 fn create_private_dir_in(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
+    fs::create_dir_all(parent).map_err(|err| {
+        format!(
+            "failed to ensure staging parent directory {}: {err}",
+            parent.display()
+        )
+    })?;
     let dir = parent.join(format!(".{prefix}-{}", Uuid::new_v4()));
     let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
+    builder.recursive(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;
@@ -876,6 +956,34 @@ fn create_private_dir_in(parent: &Path, prefix: &str) -> Result<PathBuf, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_download_url_rejects_spoofed_localhost_and_non_https() {
+        assert!(
+            validate_download_url(
+                "https://github.com/perturn/perturn-cli/releases/download/v0.3.0/perturn.tar.gz"
+            )
+            .is_ok()
+        );
+        assert!(validate_download_url("http://127.0.0.1:8080/x").is_ok());
+        assert!(validate_download_url("http://localhost:8080/x").is_ok());
+
+        for bad in [
+            "http://localhost.attacker.com/x",
+            "http://127.0.0.1.evil.com/x",
+            "http://localhost@attacker.com/x",
+            "http://127.0.0.1@attacker.com/x",
+            "http://example.com/perturn.tar.gz",
+            "ftp://github.com/perturn.tar.gz",
+            "file:///tmp/perturn.tar.gz",
+            "not-a-url",
+        ] {
+            assert!(
+                validate_download_url(bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+    }
 
     #[test]
     fn semver_comparison_handles_prefixes_and_prereleases() {

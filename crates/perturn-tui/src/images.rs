@@ -1,12 +1,13 @@
 //! Native image & SVG loading, longest-edge resizing, and truecolor Unicode half-block (`▀`)
 //! inline terminal image rendering (with clean alpha blending onto the active TUI canvas).
 
+use std::io::Cursor;
 use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView as _};
+use image::{DynamicImage, GenericImageView as _, ImageReader, Limits};
 use perturn_protocol::ContentBlock;
 use perturn_tools::load_image_or_svg;
 use ratatui::style::{Color, Style};
@@ -16,6 +17,10 @@ use crate::TuiError;
 
 /// Maximum pixel length along either dimension before sending to an LLM provider.
 pub const MAX_IMAGE_LONG_EDGE: u32 = perturn_tools::MAX_IMAGE_LONG_EDGE;
+/// Maximum decoded image payload size (16 MiB) accepted from base64 inputs.
+pub const MAX_DECODED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_IMAGE_DIMENSION: u32 = 8192;
+const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
 /// Default inline terminal preview bounds (48 columns × 14 terminal rows = 48×28 pixels).
 pub const INLINE_PREVIEW_MAX_COLS: u32 = 48;
 pub const INLINE_PREVIEW_MAX_ROWS: u32 = 14;
@@ -56,6 +61,29 @@ pub fn load_and_resize_image(path: &Path) -> Result<AttachedImage, TuiError> {
     })
 }
 
+/// Decodes a base64 image payload while enforcing [`MAX_DECODED_IMAGE_BYTES`] and strict
+/// [`image::Limits`] to prevent decompression-bomb allocations.
+pub(crate) fn decode_bounded_base64_image(data_base64: &str) -> Option<(Vec<u8>, DynamicImage)> {
+    let trimmed = data_base64.trim();
+    if trimmed.len() > MAX_DECODED_IMAGE_BYTES.div_ceil(3) * 4 {
+        return None;
+    }
+    let raw = STANDARD.decode(trimmed).ok()?;
+    if raw.len() > MAX_DECODED_IMAGE_BYTES {
+        return None;
+    }
+    let mut reader = ImageReader::new(Cursor::new(&raw))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    Some((raw, img))
+}
+
 /// Decodes a base64 image payload (e.g. from `attach_image` tool output or session history) into
 /// truecolor Unicode half-block terminal lines, alpha-blended onto `backdrop` when transparent.
 pub fn render_inline_image_from_base64(
@@ -64,9 +92,21 @@ pub fn render_inline_image_from_base64(
     max_rows: u32,
     backdrop: Option<Color>,
 ) -> Option<Vec<Line<'static>>> {
-    let raw = STANDARD.decode(data_base64.trim()).ok()?;
-    let img = image::load_from_memory(&raw).ok()?;
+    let (_, img) = decode_bounded_base64_image(data_base64)?;
     Some(render_inline_image(&img, max_cols, max_rows, backdrop))
+}
+
+/// Encodes a base64 image payload into a native terminal graphics escape sequence (Kitty, iTerm2,
+/// or Sixel) for `protocol`, returning `None` for [`crate::graphics::TerminalGraphicsProtocol::HalfBlock`]
+/// or if decoding fails.
+pub fn encode_image_for_protocol(
+    data_base64: &str,
+    label: &str,
+    protocol: crate::graphics::TerminalGraphicsProtocol,
+    cols: u16,
+    rows: u16,
+) -> Option<String> {
+    crate::graphics::encode_native_from_base64(data_base64, label, protocol, cols, rows)
 }
 
 /// Renders `img` as truecolor Unicode upper-half-block (`▀`) terminal art where each character cell
@@ -176,5 +216,77 @@ mod tests {
         assert_eq!(attached.media_type, "image/png");
         assert!(attached.preview_lines.len() >= 2);
         assert!(attached.preview_lines[0].to_string().contains('▀'));
+    }
+
+    #[test]
+    fn encodes_rasterized_svg_for_native_terminal_protocols() {
+        use crate::graphics::TerminalGraphicsProtocol;
+
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("badge.svg");
+        std::fs::write(
+            &path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+                <rect width="100" height="100" rx="16" fill="#2b66e0"/>
+                <circle cx="50" cy="50" r="28" fill="#22d3ee"/>
+            </svg>"##,
+        )
+        .expect("write svg");
+
+        let attached = load_and_resize_image(&path).expect("load svg");
+        let ContentBlock::Image { data_base64, .. } = &attached.block else {
+            panic!("expected ContentBlock::Image");
+        };
+
+        assert!(
+            encode_image_for_protocol(
+                data_base64,
+                &attached.label,
+                TerminalGraphicsProtocol::HalfBlock,
+                32,
+                10,
+            )
+            .is_none()
+        );
+
+        let kitty = encode_image_for_protocol(
+            data_base64,
+            &attached.label,
+            TerminalGraphicsProtocol::Kitty,
+            32,
+            10,
+        )
+        .expect("kitty sequence");
+        assert!(kitty.starts_with("\x1b_Ga=T,f=100,c=32,r=10,q=2,m="));
+        assert!(kitty.ends_with("\x1b\\"));
+
+        let iterm = encode_image_for_protocol(
+            data_base64,
+            &attached.label,
+            TerminalGraphicsProtocol::ITerm2,
+            32,
+            10,
+        )
+        .expect("iterm2 sequence");
+        assert!(iterm.starts_with("\x1b]1337;File=name="));
+        assert!(iterm.ends_with('\x07'));
+
+        let sixel = encode_image_for_protocol(
+            data_base64,
+            &attached.label,
+            TerminalGraphicsProtocol::Sixel,
+            32,
+            10,
+        )
+        .expect("sixel sequence");
+        assert!(sixel.starts_with("\x1bPq"));
+        assert!(sixel.ends_with("\x1b\\"));
+        assert!(sixel.contains('-'));
+    }
+
+    #[test]
+    fn rejects_oversized_base64_image_payloads() {
+        let oversized = "A".repeat(MAX_DECODED_IMAGE_BYTES.div_ceil(3) * 4 + 4);
+        assert!(render_inline_image_from_base64(&oversized, 16, 6, None).is_none());
     }
 }

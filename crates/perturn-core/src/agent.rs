@@ -78,6 +78,8 @@ pub struct AgentSession {
     plugin_prompt_extra: Option<String>,
     tracer: OtlpTracer,
     turn_system_note: Option<String>,
+    session_start_note: Option<String>,
+    session_started_notified: bool,
     reasoning_effort: Option<ReasoningEffort>,
     fast_model: Option<String>,
     redactor: SecretRedactor,
@@ -116,20 +118,31 @@ impl AgentSession {
         let mut base_tool_ctx = ToolContext::new(opts.workspace.clone(), TurnMode::Agent);
         base_tool_ctx.ui_handler.clone_from(&opts.ui_handler);
 
+        let is_perturn = opts.provider.eq_ignore_ascii_case("perturn");
+        let redactor = SecretRedactor::for_provider(&LocalDlpConfig::default(), is_perturn);
+
         let rules = RulesAndSkills::discover(&opts.workspace, opts.home_dir.as_deref());
         tools.register(Arc::new(LoadSkillTool::new(Arc::new(rules.clone()))));
+        let hooks = HookRegistry::new();
         let subagents = if opts.enable_subagents {
-            let rt = Arc::new(SubagentRuntime::new(
-                session_id,
-                opts.workspace.clone(),
-                opts.home_dir.clone(),
-                opts.provider.clone(),
-                opts.wire,
-                opts.model.clone(),
-                Arc::clone(&llm),
-                Arc::clone(&tools),
-                Arc::clone(&store),
-            ));
+            let rt = Arc::new(
+                SubagentRuntime::new(
+                    session_id,
+                    opts.workspace.clone(),
+                    opts.home_dir.clone(),
+                    opts.provider.clone(),
+                    opts.wire,
+                    opts.model.clone(),
+                    Arc::clone(&llm),
+                    Arc::clone(&tools),
+                    Arc::clone(&store),
+                )
+                .with_hooks(hooks.clone())
+                .with_approval_policy(opts.approval_policy),
+            );
+            rt.set_sandbox_mode(base_tool_ctx.sandbox_mode);
+            rt.set_permission_rules(PermissionRulesConfig::default());
+            rt.set_redactor(Some(redactor.clone()));
             tools.register(Arc::new(TaskTool::new(Arc::clone(&rt))));
             tools.register(Arc::new(TasksTool::new(Arc::clone(&rt))));
             Some(rt)
@@ -146,8 +159,6 @@ impl AgentSession {
         tools.register(Arc::new(MemorySaveTool::new(Arc::clone(&memory))));
         tools.register(Arc::new(MemoryForgetTool::new(Arc::clone(&memory))));
 
-        let is_perturn = opts.provider.eq_ignore_ascii_case("perturn");
-        let redactor = SecretRedactor::for_provider(&LocalDlpConfig::default(), is_perturn);
         let approvals = ApprovalEngine::new(opts.approval_policy);
         Ok(Self {
             session_id,
@@ -161,13 +172,15 @@ impl AgentSession {
             steer_queue: Arc::new(Mutex::new(Vec::new())),
             rules,
             subagents,
-            hooks: HookRegistry::new(),
+            hooks,
             checkpoints,
             memory,
             permission_rules: PermissionRulesConfig::default(),
             plugin_prompt_extra: None,
             tracer: OtlpTracer::from_env(),
             turn_system_note: None,
+            session_start_note: None,
+            session_started_notified: false,
             reasoning_effort: None,
             fast_model: None,
             redactor,
@@ -215,14 +228,38 @@ impl AgentSession {
     pub fn set_local_dlp(&mut self, config: &LocalDlpConfig) {
         let is_perturn = self.opts.provider.eq_ignore_ascii_case("perturn");
         self.redactor = SecretRedactor::for_provider(config, is_perturn);
+        if let Some(sub) = &self.subagents {
+            sub.set_redactor(Some(self.redactor.clone()));
+        }
     }
 
     pub fn disable_local_dlp(&mut self) {
         self.redactor = SecretRedactor::disabled();
+        if let Some(sub) = &self.subagents {
+            sub.set_redactor(Some(self.redactor.clone()));
+        }
+    }
+
+    pub(crate) fn set_redactor(&mut self, redactor: SecretRedactor) {
+        self.redactor.clone_from(&redactor);
+        if let Some(sub) = &self.subagents {
+            sub.set_redactor(Some(redactor));
+        }
+    }
+
+    pub(crate) fn attach_hooks(&mut self, hooks: HookRegistry) {
+        self.hooks = hooks;
     }
 
     pub const fn is_redaction_active(&self) -> bool {
         self.redactor.is_enabled()
+    }
+
+    fn checkpoints_home(&self) -> PathBuf {
+        self.opts
+            .home_dir
+            .clone()
+            .unwrap_or_else(|| self.opts.workspace.join(".perturn"))
     }
 
     /// Forks the active SQLite session into a new branch and switches this [`AgentSession`] onto it.
@@ -231,13 +268,17 @@ impl AgentSession {
         title: Option<&str>,
     ) -> Result<SessionSummary, CoreError> {
         let forked = self.store.fork_session(self.session_id, None, title)?;
+        let sandbox_mode = self.base_tool_ctx.sandbox_mode;
         self.session_id = forked.id;
-        let checkpoints_home = self
-            .opts
-            .home_dir
-            .clone()
-            .unwrap_or_else(|| self.opts.workspace.join(".perturn"));
+        self.base_tool_ctx = self.base_tool_ctx.with_sandbox_mode(sandbox_mode);
+        self.session_started_notified = false;
+        self.session_start_note = None;
+        self.turn_system_note = None;
+        let checkpoints_home = self.checkpoints_home();
         self.checkpoints = CheckpointManager::new(&checkpoints_home, &self.session_id.to_string());
+        if let Some(sub) = &self.subagents {
+            sub.set_parent_session_id(self.session_id);
+        }
         Ok(forked)
     }
 
@@ -336,6 +377,24 @@ impl AgentSession {
         &self.store
     }
 
+    pub const fn sandbox_mode(&self) -> perturn_tools::SandboxMode {
+        self.base_tool_ctx.sandbox_mode
+    }
+
+    pub fn set_sandbox_mode(&mut self, mode: perturn_tools::SandboxMode) {
+        self.base_tool_ctx.sandbox_mode = mode;
+        if let Some(sub) = &self.subagents {
+            sub.set_sandbox_mode(mode);
+        }
+    }
+
+    /// Fires `on_stop` lifecycle hooks when a session shuts down cleanly.
+    pub async fn notify_stop(&self, reason: &str) {
+        self.hooks
+            .run_on_stop(&self.session_id.to_string(), reason)
+            .await;
+    }
+
     pub fn set_ui_handler(&mut self, handler: Option<Arc<dyn UiPromptHandler>>) {
         self.opts.ui_handler.clone_from(&handler);
         self.base_tool_ctx.ui_handler = handler;
@@ -348,11 +407,18 @@ impl AgentSession {
     /// Registers a dynamic per-tool approval override resolver (e.g. MCP per-tool Allow/Ask/Deny policies).
     pub fn set_approval_override(&mut self, resolver: ApprovalOverrideResolver) {
         let policy = self.opts.approval_policy;
-        self.approvals = ApprovalEngine::new(policy).with_override_resolver(Some(resolver));
+        self.approvals =
+            ApprovalEngine::new(policy).with_override_resolver(Some(Arc::clone(&resolver)));
+        if let Some(sub) = &self.subagents {
+            sub.set_approval_override(Some(resolver));
+        }
     }
 
     pub fn set_permission_rules(&mut self, rules: PermissionRulesConfig) {
-        self.permission_rules = rules;
+        self.permission_rules.clone_from(&rules);
+        if let Some(sub) = &self.subagents {
+            sub.set_permission_rules(rules);
+        }
     }
 
     pub fn set_plugin_prompt_extra(&mut self, extra: Option<String>) {
@@ -418,12 +484,20 @@ impl AgentSession {
             &format!("{}/{}", self.opts.provider, self.opts.model),
             None,
         )?;
+        let sandbox_mode = self.base_tool_ctx.sandbox_mode;
         self.session_id = created.id;
         self.history.clear();
-        self.base_tool_ctx = ToolContext::new(self.opts.workspace.clone(), TurnMode::Agent);
+        self.base_tool_ctx = ToolContext::new(self.opts.workspace.clone(), TurnMode::Agent)
+            .with_sandbox_mode(sandbox_mode);
         self.base_tool_ctx
             .ui_handler
             .clone_from(&self.opts.ui_handler);
+        self.session_started_notified = false;
+        self.session_start_note = None;
+        self.turn_system_note = None;
+        let checkpoints_home = self.checkpoints_home();
+        self.checkpoints = CheckpointManager::new(&checkpoints_home, &self.session_id.to_string());
+        self.approvals.clear_session_approvals();
         self.rules = RulesAndSkills::discover(&self.opts.workspace, self.opts.home_dir.as_deref());
         if let Some(sub) = &self.subagents {
             sub.set_parent_session_id(self.session_id);
@@ -436,18 +510,33 @@ impl AgentSession {
 
     /// Switches to an existing persisted session and reloads its message history.
     pub fn switch_session(&mut self, id: Uuid) -> Result<(), CoreError> {
-        if self.store.get_session(id)?.is_none() {
+        let Some(existing) = self.store.get_session(id)? else {
+            return Err(CoreError::Session(perturn_session::SessionError::NotFound(
+                id,
+            )));
+        };
+        if existing.is_subagent
+            || !workspaces_match(&self.opts.workspace, Path::new(&existing.workspace_path))
+        {
             return Err(CoreError::Session(perturn_session::SessionError::NotFound(
                 id,
             )));
         }
         let entries = self.store.list_entries(id, None, None)?;
+        let sandbox_mode = self.base_tool_ctx.sandbox_mode;
         self.session_id = id;
         self.history = entries.into_iter().map(|e| e.message).collect();
-        self.base_tool_ctx = ToolContext::new(self.opts.workspace.clone(), TurnMode::Agent);
+        self.base_tool_ctx = ToolContext::new(self.opts.workspace.clone(), TurnMode::Agent)
+            .with_sandbox_mode(sandbox_mode);
         self.base_tool_ctx
             .ui_handler
             .clone_from(&self.opts.ui_handler);
+        self.session_started_notified = false;
+        self.session_start_note = None;
+        self.turn_system_note = None;
+        let checkpoints_home = self.checkpoints_home();
+        self.checkpoints = CheckpointManager::new(&checkpoints_home, &self.session_id.to_string());
+        self.approvals.clear_session_approvals();
         self.rules = RulesAndSkills::discover(&self.opts.workspace, self.opts.home_dir.as_deref());
         if let Some(sub) = &self.subagents {
             sub.set_parent_session_id(self.session_id);
@@ -460,18 +549,38 @@ impl AgentSession {
 
     /// Summarizes older conversation turns into a compact checkpoint using the active model.
     /// Returns `Ok(Some((messages_before, messages_after)))` when compaction ran, or `Ok(None)` if
-    /// history is already short.
+    /// history is already short or blocked by a `pre_compact` hook.
     pub async fn compact_history(
         &mut self,
         cancel: CancellationToken,
     ) -> Result<Option<(usize, usize)>, CoreError> {
+        match self.compact_history_detailed(cancel).await? {
+            CompactOutcome::Compacted(before, after) => Ok(Some((before, after))),
+            CompactOutcome::TooShort | CompactOutcome::Blocked => Ok(None),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn compact_history_detailed(
+        &mut self,
+        cancel: CancellationToken,
+    ) -> Result<CompactOutcome, CoreError> {
         const KEEP_RECENT: usize = 4;
         if self.history.len() <= KEEP_RECENT + 1 {
-            return Ok(None);
+            return Ok(CompactOutcome::TooShort);
         }
         let before = self.history.len();
         let split_at = before - KEEP_RECENT;
         let older = &self.history[..split_at];
+
+        let used_tokens = estimate_messages_bytes(&self.history) / 4;
+        let pre_compact = self
+            .hooks
+            .run_pre_compact(&self.session_id.to_string(), before, used_tokens)
+            .await;
+        if pre_compact.block_reason.is_some() {
+            return Ok(CompactOutcome::Blocked);
+        }
 
         let mut transcript = String::new();
         for msg in older {
@@ -519,11 +628,18 @@ impl AgentSession {
             .fast_model
             .clone()
             .unwrap_or_else(|| self.opts.model.clone());
+        let mut compact_sys = "Summarize the conversation history below into a concise, factual working memory for continuing the coding task. Preserve file paths, decisions, errors, and open TODOs.".to_string();
+        if let Some(extra) = pre_compact.custom_instructions
+            && !extra.trim().is_empty()
+        {
+            compact_sys.push_str("\n\nAdditional compaction instructions:\n");
+            compact_sys.push_str(extra.trim());
+        }
         let req = LlmRequest {
             provider: self.opts.provider.clone(),
             wire: self.opts.wire,
             model: compact_model,
-            system_prompt: "Summarize the conversation history below into a concise, factual working memory for continuing the coding task. Preserve file paths, decisions, errors, and open TODOs.".to_string(),
+            system_prompt: compact_sys,
             messages: vec![Message::user_text(transcript)],
             tools: Vec::new(),
             max_tokens: Some(1024),
@@ -553,8 +669,12 @@ impl AgentSession {
         let _ =
             self.store
                 .record_compaction(self.session_id, up_to_seq, &summary_text, bytes_saved);
+        let after = new_history.len();
         self.history = new_history;
-        Ok(Some((before, self.history.len())))
+        self.hooks
+            .run_post_compact(&self.session_id.to_string(), before, after, &summary_text)
+            .await;
+        Ok(CompactOutcome::Compacted(before, after))
     }
 
     /// Runs one user turn to settlement, streaming [`AgentEvent`]s to `events_tx`.
@@ -595,6 +715,16 @@ impl AgentSession {
             state: AttentionState::Working,
         });
 
+        // Fire `session_start` hooks once per session before the first turn.
+        if !self.session_started_notified {
+            self.session_started_notified = true;
+            let ws_str = self.opts.workspace.to_string_lossy().into_owned();
+            self.session_start_note = self
+                .hooks
+                .run_session_start(&self.session_id.to_string(), &ws_str)
+                .await;
+        }
+
         // Run `before_turn` hooks before mutating history or invoking the LLM.
         let user_preview = user_blocks
             .iter()
@@ -625,7 +755,11 @@ impl AgentSession {
                 .await;
             return Ok(String::new());
         }
-        self.turn_system_note = pre_turn.system_note;
+        self.turn_system_note = match (&self.session_start_note, pre_turn.system_note) {
+            (Some(s), Some(t)) => Some(format!("{s}\n{t}")),
+            (Some(s), None) => Some(s.clone()),
+            (None, t) => t,
+        };
 
         // Auto-title fresh sessions from the first user text block.
         if self.history.is_empty() {
@@ -659,6 +793,7 @@ impl AgentSession {
         let mut turn_usage = TokenUsage::default();
         let mut final_text = String::new();
         let mut aborted = false;
+        let mut auto_compact_blocked = false;
 
         let mut turn_ctx = self.base_tool_ctx.with_turn_mode(mode.clone());
         turn_ctx.cancel = cancel.clone();
@@ -678,32 +813,38 @@ impl AgentSession {
 
             // Automatic summarization compaction when approaching the context window ceiling.
             let pre_budget = self.context_budget(&mode);
-            if should_auto_compact(
-                &pre_budget,
-                self.opts.auto_compact_threshold_pct,
-                self.history.len(),
-            ) {
+            if !auto_compact_blocked
+                && should_auto_compact(
+                    &pre_budget,
+                    self.opts.auto_compact_threshold_pct,
+                    self.history.len(),
+                )
+            {
                 let before_bytes = estimate_messages_bytes(&self.history);
-                if let Ok(Some((before_msgs, after_msgs))) =
-                    self.compact_history(cancel.clone()).await
-                {
-                    let after_bytes = estimate_messages_bytes(&self.history);
-                    let summary = self
-                        .history
-                        .first()
-                        .and_then(|m| {
-                            m.content.iter().find_map(|b| match b {
-                                ContentBlock::Text { text } => Some(text.clone()),
-                                _ => None,
+                match self.compact_history_detailed(cancel.clone()).await {
+                    Ok(CompactOutcome::Compacted(before_msgs, after_msgs)) => {
+                        let after_bytes = estimate_messages_bytes(&self.history);
+                        let summary = self
+                            .history
+                            .first()
+                            .and_then(|m| {
+                                m.content.iter().find_map(|b| match b {
+                                    ContentBlock::Text { text } => Some(text.clone()),
+                                    _ => None,
+                                })
                             })
-                        })
-                        .unwrap_or_default();
-                    let _ = events_tx.send(AgentEvent::CompactionFinished {
-                        messages_before: before_msgs,
-                        messages_after: after_msgs,
-                        bytes_saved: before_bytes.saturating_sub(after_bytes),
-                        summary,
-                    });
+                            .unwrap_or_default();
+                        let _ = events_tx.send(AgentEvent::CompactionFinished {
+                            messages_before: before_msgs,
+                            messages_after: after_msgs,
+                            bytes_saved: before_bytes.saturating_sub(after_bytes),
+                            summary,
+                        });
+                    }
+                    Ok(CompactOutcome::Blocked) => {
+                        auto_compact_blocked = true;
+                    }
+                    Ok(CompactOutcome::TooShort) | Err(_) => {}
                 }
             }
 
@@ -722,6 +863,10 @@ impl AgentSession {
                     if let Some(sub) = &self.subagents {
                         sub.set_events_sink(None);
                     }
+                    self.turn_system_note = None;
+                    self.hooks
+                        .run_after_turn(&turn_id, &final_text, &turn_usage, false)
+                        .await;
                     let _ = events_tx.send(AgentEvent::Error {
                         message: err.to_string(),
                         retryable: false,
@@ -1066,9 +1211,14 @@ impl AgentSession {
         let all_parallel_safe = calls.iter().all(|c| {
             self.tools.get(&c.name).is_some_and(|t| t.spec().read_only)
                 && !self.approvals.needs_approval(&c.name, true)
+                && !is_high_risk_tool_call(&c.name, &c.input)
+                && !matches!(
+                    evaluate_tool_call(&c.name, &c.input, &self.permission_rules),
+                    Some(RuleVerdict::Ask | RuleVerdict::Deny)
+                )
         });
 
-        if all_parallel_safe && calls.len() > 1 {
+        if !ctx.cancel.is_cancelled() && all_parallel_safe && calls.len() > 1 {
             let futs = calls
                 .into_iter()
                 .map(|c| self.execute_one_tool(turn_id, c, ctx, events_tx));
@@ -1077,6 +1227,26 @@ impl AgentSession {
 
         let mut results = Vec::with_capacity(calls.len());
         for call in calls {
+            if ctx.cancel.is_cancelled() {
+                let _ = events_tx.send(AgentEvent::ToolFinished {
+                    turn_id: turn_id.to_string(),
+                    tool_use_id: call.id.clone(),
+                    name: call.name,
+                    is_error: true,
+                    duration_ms: 0,
+                    diff: None,
+                    overflow_path: None,
+                    images: Vec::new(),
+                });
+                results.push(ContentBlock::ToolResult {
+                    tool_use_id: call.id,
+                    content: vec![ToolResultContent::Text {
+                        text: "Tool call aborted".to_string(),
+                    }],
+                    is_error: true,
+                });
+                continue;
+            }
             results.push(self.execute_one_tool(turn_id, call, ctx, events_tx).await);
         }
         results
@@ -1324,6 +1494,19 @@ impl AgentSession {
             content: redacted_content,
             is_error: output.is_error,
         }
+    }
+}
+
+enum CompactOutcome {
+    Compacted(usize, usize),
+    TooShort,
+    Blocked,
+}
+
+fn workspaces_match(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a.to_string_lossy() == b.to_string_lossy(),
     }
 }
 

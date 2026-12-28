@@ -33,7 +33,11 @@ pub use context::{TodoItem, ToolContext, UiPromptHandler, compute_file_diff};
 pub use images::{LoadedImage, MAX_IMAGE_LONG_EDGE, is_svg_path, load_image_or_svg};
 pub use lsp::{LspManager, LspTool, collect_post_edit_diagnostics};
 pub use patch::ApplyPatchTool;
-pub use sandbox::{SandboxMode, build_sandboxed_command};
+pub use sandbox::{
+    SCRUBBED_SECRET_ENV_VARS, SandboxBackend, SandboxCommand, SandboxMode, WORKSPACE_ONLY_ALIAS,
+    build_sandboxed_command, build_sandboxed_command_detailed, detect_sandbox_backend,
+    is_sensitive_env_name,
+};
 pub use truncate::{DEFAULT_MAX_OUTPUT_BYTES, bound_output};
 pub use web::{WebFetchTool, WebPolicy, WebSearchTool};
 

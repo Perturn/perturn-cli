@@ -899,6 +899,7 @@ fn render_completion_popup(
     let sel_idx = selected.min(rows.len().saturating_sub(1));
     let start = sel_idx.saturating_sub(visible_rows.saturating_sub(1));
     let inner_width = usize::from(popup_width.saturating_sub(2)).max(4);
+    let hi = inner_width.saturating_sub(2).min(48);
     let max_left = rows
         .iter()
         .skip(start)
@@ -906,7 +907,7 @@ fn render_completion_popup(
         .map(|(l, _)| l.width())
         .max()
         .unwrap_or(24)
-        .clamp(16, inner_width.saturating_sub(2).min(48));
+        .clamp(16usize.min(hi), hi);
 
     let lines: Vec<Line<'static>> = rows
         .iter()
@@ -985,6 +986,7 @@ fn truncate_to_width(s: &str, max_width: usize) -> String {
     out
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let theme = app.theme;
     let (mode_label, mode_color) = match &app.turn_mode {
@@ -1031,6 +1033,15 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         ));
     }
 
+    if app.sandbox_mode != perturn_tools::SandboxMode::Off {
+        spans.push(Span::styled(
+            format!("sbx:{} ", app.sandbox_mode.label()),
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
     if let Some(branch) = &app.git_branch {
         spans.push(Span::styled(
             format!("⎇ {branch} "),
@@ -1074,6 +1085,16 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         format!(" │ {tok_label} tok{cost_suffix}"),
         theme.muted_style(),
     ));
+
+    if let Some(custom) = &app.custom_statusline
+        && !custom.is_empty()
+    {
+        spans.push(Span::styled(" │ ", theme.muted_style()));
+        spans.push(Span::styled(
+            custom.clone(),
+            Style::default().fg(theme.accent),
+        ));
+    }
 
     if let Some((toast, _)) = &app.status_toast {
         spans.push(Span::styled(" │ ", theme.muted_style()));
@@ -1805,10 +1826,10 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, overlay: &ActiveOverlay, ap
 }
 
 fn centered_rect(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
-    let width =
-        ((u32::from(area.width) * u32::from(percent_x)) / 100).clamp(24, u32::from(area.width));
-    let height =
-        ((u32::from(area.height) * u32::from(percent_y)) / 100).clamp(8, u32::from(area.height));
+    let max_w = u32::from(area.width);
+    let max_h = u32::from(area.height);
+    let width = ((max_w * u32::from(percent_x)) / 100).clamp(24u32.min(max_w), max_w);
+    let height = ((max_h * u32::from(percent_y)) / 100).clamp(8u32.min(max_h), max_h);
     let w = u16::try_from(width).unwrap_or(area.width).min(area.width);
     let h = u16::try_from(height)
         .unwrap_or(area.height)
@@ -1980,7 +2001,7 @@ mod tests {
             session_id: Uuid::nil(),
             provider: "perturn".to_string(),
             model: "auto".to_string(),
-            workspace: PathBuf::from("e:/projects/perturn-cli"),
+            workspace: PathBuf::from("/workspace/demo"),
             turn_mode: TurnMode::Agent,
             options: TuiOptions {
                 show_thinking: false,
@@ -1988,6 +2009,7 @@ mod tests {
                 compact_header: false,
                 skip_startup_animation: true,
                 theme,
+                ..TuiOptions::default()
             },
             initial_messages: Vec::new(),
         })
@@ -2038,7 +2060,7 @@ mod tests {
             session_id: Uuid::nil(),
             provider: "perturn".to_string(),
             model: "auto".to_string(),
-            workspace: PathBuf::from("e:/projects/perturn-cli"),
+            workspace: PathBuf::from("/workspace/demo"),
             turn_mode: TurnMode::Agent,
             options: TuiOptions {
                 skip_startup_animation: false,
@@ -2639,5 +2661,68 @@ mod tests {
             [crate::app::AppAction::InvokeSkill { name, args }]
                 if name == "rust-audit" && args == "check crates"
         ));
+    }
+
+    #[test]
+    fn v03_sandbox_graphics_and_custom_statusline_render_in_footer() {
+        let mut app = sample_app(ThemeKind::Dark);
+        app.composer.set_text("/sandbox workspace-write");
+        let actions = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            actions.as_slice(),
+            [crate::app::AppAction::SetSandbox(
+                perturn_tools::SandboxMode::WorkspaceWrite
+            )]
+        ));
+        assert_eq!(app.sandbox_mode, perturn_tools::SandboxMode::WorkspaceWrite);
+
+        app.composer.set_text("/graphics kitty");
+        let gfx_actions = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(gfx_actions.len(), 0);
+        assert_eq!(
+            app.graphics_protocol,
+            crate::graphics::TerminalGraphicsProtocol::Kitty
+        );
+
+        app.custom_statusline = Some("ci:green".to_string());
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).expect("terminal");
+        terminal.draw(|f| render(f, &app)).expect("draw");
+        let out = buffer_text(&terminal);
+        assert!(
+            out.contains("sbx:ws"),
+            "expected sandbox footer badge: {out}"
+        );
+        assert!(
+            out.contains("ci:green"),
+            "expected custom statusline in footer: {out}"
+        );
+    }
+
+    #[test]
+    fn renders_modal_and_completion_popup_on_tiny_14x7_terminal_without_panic() {
+        let mut app = sample_app(ThemeKind::Dark);
+        app.composer.set_text("/mo");
+
+        let mut terminal = Terminal::new(TestBackend::new(14, 7)).expect("tiny terminal");
+        terminal
+            .draw(|f| render(f, &app))
+            .expect("draw completion popup on 14x7");
+
+        let (tx, _rx) = oneshot::channel();
+        app.open_ui_prompt(
+            UiRequest::Approval {
+                request_id: "req_tiny".to_string(),
+                tool_name: "bash".to_string(),
+                title: "Confirm".to_string(),
+                summary: "Run check".to_string(),
+                risk: ApprovalRisk::Medium,
+                command: Some("echo hi".to_string()),
+                diff: None,
+            },
+            tx,
+        );
+        terminal
+            .draw(|f| render(f, &app))
+            .expect("draw modal overlay on 14x7");
     }
 }

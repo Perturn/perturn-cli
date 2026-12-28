@@ -27,7 +27,10 @@ An open-source, high-performance CLI AI coding agent written in Rust for [Pertur
   - First-class typed `TurnMode` (`agent`, `ask`, `plan`, `edit`), granular glob permission rules, automatic pre-turn checkpoints & `/rewind`, isolated `--worktree` git checkouts, background `/tasks`, persistent `/memory`, native LSP code navigation, SSRF-hardened web fetch/search, and OS-level subprocess sandboxing.
   - SQLite WAL session store (`~/.perturn/sessions.db`) with branching, auto-compaction checkpoints, and legacy `pi` JSONL import (`perturn sessions import-legacy`).
   - Security-first storage: OS credential stores (Windows DPAPI with volatile zero-wipe / macOS Keychain / Linux Secret Service), `0700`/`0600` private permissions, scrubbed subprocess environments, and SHA-256 workspace trust pins (`perturn trust`).
-- **Bidirectional JSON-RPC v2 & Extension Host (`--mode rpc`):** Versioned protocol (`2.0`) powering Perturn Desktop, Mobile, and IDE hosts (`initialize`, `turn.*`, `session.*`, `model.set`/`model.list`, `commands.list`, `ui.respond`, and reverse `host.invoke_tool` / `host.invoke_hook`).
+- **Bidirectional JSON-RPC v2 (`--mode rpc`) & Agent Client Protocol (`perturn acp`):** Versioned Extension Host protocol (`2.0`) for Perturn Desktop/Mobile plus a native **ACP v1** stdio server for Zed, JetBrains IDEs, Neovim, and Emacs.
+- **OS command sandboxing (`--sandbox`, `/sandbox`):** Explicit `off` / `read-only` / `workspace-write` / `workspace-offline` isolation via Linux `bwrap`, macOS Seatbelt (`sandbox-exec`), and Windows restricted execution + comprehensive secret env scrubbing.
+- **Expanded hook lifecycle & custom statusline:** `session_start`, `pre_compact`, `post_compact`, `on_stop`, and `subagent_stop` hooks (native + Claude Code `hooks.json` compatible) plus a global `statusline_command` footer hook.
+- **Native terminal graphics (`/graphics`):** Auto-detected Kitty Graphics APC, iTerm2 OSC 1337, and Sixel DCS inline image rendering (for Ghostty, Kitty, WezTerm, iTerm2, foot) with automatic `tmux`/`screen` safety and universal truecolor half-block (`▀`) fallback.
 - **CI, telemetry & self-update:** Streaming NDJSON (`--mode json`), `--max-turns`, `--max-budget-usd`, `--output-schema`, OTLP traces, deterministic `perturn eval`, and SHA-256 verified `perturn update`.
 - **MIT licensed:** `unsafe_code = "deny"` across all 10 crates and strict permissive license checking via `deny.toml`.
 
@@ -89,6 +92,12 @@ perturn --worktree -p "refactor error handling and run tests"
 
 # Bidirectional JSON-RPC v2 + Extension Host over stdio
 perturn --mode rpc
+
+# Agent Client Protocol (ACP) v1 stdio server (Zed, JetBrains, Neovim, Emacs)
+perturn acp
+
+# OS-sandboxed autonomous run
+perturn --sandbox workspace-offline -p "run cargo test --offline"
 ```
 
 ### MCP, Plugins, Trust & Evaluation
@@ -124,6 +133,7 @@ perturn update --check
 | `/init` / `/review [ref]` | Bootstrap `AGENTS.md` / review uncommitted or branch diff |
 | `/fork` / `/export [file]` | Fork current SQLite session / export transcript to Markdown |
 | `/plan` / `/mode agent\|ask\|plan\|edit` | Toggle read-only Plan Mode or switch execution mode |
+| `/sandbox [mode]` / `/graphics [proto]` | Cycle/set OS sandbox (`off\|read-only\|workspace-write\|workspace-offline`) or terminal graphics (`auto\|kitty\|iterm2\|sixel\|half-block`) |
 | `/mcp` / `/plugins` / `/<skill>` | Manage MCP servers, plugins, or invoke any discovered `SKILL.md` |
 | `/diff` / `/rewind` | Inspect working-tree diffs or rewind to a pre-turn checkpoint |
 | `/memory` / `/tasks` / `/router` | Manage persistent memory, background tasks, or router metrics |

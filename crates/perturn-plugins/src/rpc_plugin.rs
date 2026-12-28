@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use perturn_core::hooks::PreCompactOutcome;
 use perturn_core::{AgentHook, BeforeToolOutcome, BeforeTurnOutcome};
 use perturn_protocol::rpc::{
     HookPoint, HostHookDecision, HostInvokeHookParams, HostInvokeToolParams, HostInvokeToolResult,
@@ -26,7 +27,7 @@ use tracing::warn;
 use crate::PluginError;
 use crate::hooks::build_scrubbed_env;
 use crate::manifest::{
-    RpcPluginSpec, expand_plugin_vars, resolve_plugin_executable, validate_plugin_tool_name,
+    RpcPluginSpec, expand_plugin_dir_vars, resolve_plugin_executable, validate_plugin_tool_name,
 };
 
 const RPC_PLUGIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -258,9 +259,39 @@ impl RpcPluginClient {
         if !self.subscribed_hooks.contains(&hook) {
             return None;
         }
-        let params = serde_json::to_value(HostInvokeHookParams { hook, payload }).ok()?;
+        let params = match serde_json::to_value(HostInvokeHookParams { hook, payload }) {
+            Ok(v) => v,
+            Err(err) => {
+                warn!(plugin = %self.plugin_id, ?hook, %err, "rpc plugin hook encode failed");
+                return Some(HostHookDecision {
+                    action: "block".to_string(),
+                    reason: Some(format!(
+                        "plugin '{}' rpc hook encode error: {err}",
+                        self.plugin_id
+                    )),
+                    modified_input: None,
+                    system_note: None,
+                    custom_instructions: None,
+                });
+            }
+        };
         match self.request("plugin.invoke_hook", params).await {
-            Ok(raw) => serde_json::from_value::<HostHookDecision>(raw).ok(),
+            Ok(raw) => match serde_json::from_value::<HostHookDecision>(raw) {
+                Ok(decision) => Some(decision),
+                Err(err) => {
+                    warn!(plugin = %self.plugin_id, ?hook, %err, "rpc plugin hook decision decode failed");
+                    Some(HostHookDecision {
+                        action: "block".to_string(),
+                        reason: Some(format!(
+                            "plugin '{}' rpc hook returned invalid decision JSON: {err}",
+                            self.plugin_id
+                        )),
+                        modified_input: None,
+                        system_note: None,
+                        custom_instructions: None,
+                    })
+                }
+            },
             Err(err) => {
                 warn!(plugin = %self.plugin_id, ?hook, %err, "rpc plugin hook invocation failed");
                 Some(HostHookDecision {
@@ -268,6 +299,7 @@ impl RpcPluginClient {
                     reason: Some(format!("plugin '{}' rpc hook error: {err}", self.plugin_id)),
                     modified_input: None,
                     system_note: None,
+                    custom_instructions: None,
                 })
             }
         }
@@ -305,6 +337,17 @@ pub struct RpcPluginHook {
     client: Arc<RpcPluginClient>,
 }
 
+fn is_rpc_block_action(action: &str) -> bool {
+    matches!(
+        action.trim().to_ascii_lowercase().as_str(),
+        "block" | "deny"
+    )
+}
+
+fn is_rpc_modify_action(action: &str) -> bool {
+    action.trim().eq_ignore_ascii_case("modify")
+}
+
 #[async_trait]
 impl AgentHook for RpcPluginHook {
     async fn before_turn(
@@ -328,7 +371,7 @@ impl AgentHook for RpcPluginHook {
             return BeforeTurnOutcome::default();
         };
         BeforeTurnOutcome {
-            block_reason: (decision.action == "block").then(|| {
+            block_reason: is_rpc_block_action(&decision.action).then(|| {
                 decision.reason.unwrap_or_else(|| {
                     format!("blocked by rpc plugin '{}'", self.client.plugin_id())
                 })
@@ -360,12 +403,12 @@ impl AgentHook for RpcPluginHook {
             return BeforeToolOutcome::default();
         };
         BeforeToolOutcome {
-            block_reason: (decision.action == "block").then(|| {
+            block_reason: is_rpc_block_action(&decision.action).then(|| {
                 decision.reason.unwrap_or_else(|| {
                     format!("blocked by rpc plugin '{}'", self.client.plugin_id())
                 })
             }),
-            modified_input: (decision.action == "modify")
+            modified_input: is_rpc_modify_action(&decision.action)
                 .then_some(decision.modified_input)
                 .flatten(),
         }
@@ -388,7 +431,7 @@ impl AgentHook for RpcPluginHook {
         else {
             return;
         };
-        if decision.action == "block" {
+        if is_rpc_block_action(&decision.action) {
             output.is_error = true;
             output.content.push(ToolResultContent::Text {
                 text: decision.reason.unwrap_or_else(|| {
@@ -416,6 +459,39 @@ impl AgentHook for RpcPluginHook {
             )
             .await;
     }
+
+    async fn pre_compact(
+        &self,
+        session_id: &str,
+        message_count: usize,
+        used_tokens: usize,
+    ) -> PreCompactOutcome {
+        let Some(decision) = self
+            .client
+            .invoke_hook(
+                HookPoint::PreCompact,
+                json!({
+                    "session_id": session_id,
+                    "message_count": message_count,
+                    "used_tokens": used_tokens,
+                }),
+            )
+            .await
+        else {
+            return PreCompactOutcome::default();
+        };
+        PreCompactOutcome {
+            block_reason: is_rpc_block_action(&decision.action).then(|| {
+                decision.reason.unwrap_or_else(|| {
+                    format!("blocked by rpc plugin '{}'", self.client.plugin_id())
+                })
+            }),
+            custom_instructions: decision
+                .custom_instructions
+                .or(decision.system_note)
+                .filter(|s| !s.trim().is_empty()),
+        }
+    }
 }
 
 fn spawn_rpc_process(
@@ -427,13 +503,13 @@ fn spawn_rpc_process(
 ) -> Result<RpcProcess, PluginError> {
     let env_map = build_scrubbed_env(plugin_id, plugin_dir, workspace, declared_secrets);
     let dir_str = plugin_dir.to_string_lossy();
-    let expanded_cmd = expand_plugin_vars(&spec.command, &dir_str, declared_secrets);
+    let expanded_cmd = expand_plugin_dir_vars(&spec.command, &dir_str);
     let program = resolve_plugin_executable(&expanded_cmd, plugin_dir);
     let args: Vec<String> = spec
         .args
         .iter()
         .map(|a| {
-            let exp = expand_plugin_vars(a, &dir_str, declared_secrets);
+            let exp = expand_plugin_dir_vars(a, &dir_str);
             let p = Path::new(&exp);
             if !p.is_absolute() && (exp.contains('/') || exp.contains('\\')) {
                 let cand = plugin_dir.join(p);
