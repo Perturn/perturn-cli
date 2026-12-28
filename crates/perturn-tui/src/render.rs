@@ -10,7 +10,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
-use crate::app::{ActiveOverlay, McpModalPrompt, ToolCardStatus, TranscriptEntry, TuiApp};
+use crate::app::{
+    ActiveOverlay, ActiveStreamStep, McpModalPrompt, ToolCardStatus, TranscriptEntry, TuiApp,
+};
 use crate::composer::CompletionPopup;
 use crate::logo::{
     COMPACT_MARK_COLUMNS, COMPACT_MARK_ROWS, MARK_COLUMNS, MARK_ROWS, render_logo_lines,
@@ -349,9 +351,10 @@ fn render_header(
 
 fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let theme = app.theme;
+    let inner_width = usize::from(area.width.saturating_sub(2).max(1));
     let mut lines: Vec<Line<'static>> = Vec::new();
 
-    if app.transcript.is_empty() {
+    if app.transcript.is_empty() && app.active_stream.is_none() {
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(
             "  Ready. Ask a question, describe a change, or type / to browse commands.",
@@ -362,27 +365,15 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             append_entry_lines(&mut lines, entry, app);
             lines.push(Line::default());
         }
+        if let Some(active) = &app.active_stream {
+            append_active_stream_lines(&mut lines, active, app);
+        }
     }
 
     if app.is_working {
-        let spin = SPINNER_FRAMES[app.spinner_tick % SPINNER_FRAMES.len()];
-        let label = if app.queued_steers > 0 {
-            format!(
-                " {spin} thinking / working… ({} steer queued · Esc to abort)",
-                app.queued_steers
-            )
-        } else {
-            format!(" {spin} working… (type to steer mid-turn · Esc to abort)")
-        };
-        lines.push(Line::from(Span::styled(
-            label,
-            Style::default()
-                .fg(theme.brand)
-                .add_modifier(Modifier::ITALIC),
-        )));
+        lines.push(build_working_status_line(app, inner_width));
     }
 
-    let inner_width = usize::from(area.width.saturating_sub(2).max(1));
     let wrapped = wrap_styled_lines(&lines, inner_width);
     let total_rows = wrapped.len();
     let visible_rows = usize::from(area.height).max(1);
@@ -446,11 +437,12 @@ fn append_entry_lines(lines: &mut Vec<Line<'static>>, entry: &TranscriptEntry, a
                 }
             }
         }
-        TranscriptEntry::Thinking { text } => {
+        TranscriptEntry::Thinking { text, duration_ms } => {
             let line_count = text.lines().count().max(1);
+            let dur = format_thinking_duration(*duration_ms);
             if app.show_thinking {
                 lines.push(Line::from(Span::styled(
-                    "▾ thinking (Ctrl+T to collapse)".to_string(),
+                    format!("▾ thinking ({line_count} lines{dur} — Ctrl+T to collapse)"),
                     Style::default()
                         .fg(theme.thinking)
                         .add_modifier(Modifier::BOLD),
@@ -468,7 +460,7 @@ fn append_entry_lines(lines: &mut Vec<Line<'static>>, entry: &TranscriptEntry, a
                 }
             } else {
                 lines.push(Line::from(Span::styled(
-                    format!("▸ thinking ({line_count} lines — Ctrl+T to expand)"),
+                    format!("▸ thinking ({line_count} lines{dur} — Ctrl+T to expand)"),
                     Style::default()
                         .fg(theme.thinking)
                         .add_modifier(Modifier::ITALIC),
@@ -624,6 +616,190 @@ fn append_entry_lines(lines: &mut Vec<Line<'static>>, entry: &TranscriptEntry, a
             }
         }
     }
+}
+
+fn append_active_stream_lines(
+    lines: &mut Vec<Line<'static>>,
+    active: &ActiveStreamStep,
+    app: &TuiApp,
+) {
+    let theme = app.theme;
+
+    // When collapsed (`!app.show_thinking`), active thinking stays out of the transcript flow
+    // and renders in the transient working status row so streaming text never jitters or splits.
+    if app.show_thinking && !active.thinking.is_empty() {
+        let line_count = active.thinking.lines().count().max(1);
+        let dur = format_thinking_duration(active.thinking_duration_ms());
+        let header = if active.is_thinking_active() {
+            let spin = SPINNER_FRAMES[app.spinner_tick % SPINNER_FRAMES.len()];
+            format!(" {spin} thinking… ({line_count} lines{dur} — Ctrl+T to collapse)")
+        } else {
+            format!("▾ thinking ({line_count} lines{dur} — Ctrl+T to collapse)")
+        };
+        lines.push(Line::from(Span::styled(
+            header,
+            Style::default()
+                .fg(theme.thinking)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for raw in active.thinking.lines() {
+            lines.push(Line::from(vec![
+                Span::styled("  │ ", theme.muted_style()),
+                Span::styled(
+                    raw.to_string(),
+                    Style::default()
+                        .fg(theme.thinking)
+                        .add_modifier(Modifier::ITALIC),
+                ),
+            ]));
+        }
+        lines.push(Line::default());
+    }
+
+    if !active.text.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "◆ perturn",
+            Style::default()
+                .fg(theme.assistant_badge)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for md_line in render_markdown(&active.text, theme) {
+            let mut spans = vec![Span::raw("  ")];
+            spans.extend(md_line.spans);
+            lines.push(Line::from(spans));
+        }
+        lines.push(Line::default());
+    }
+}
+
+fn build_working_status_line(app: &TuiApp, inner_width: usize) -> Line<'static> {
+    let theme = app.theme;
+    let spin = SPINNER_FRAMES[app.spinner_tick % SPINNER_FRAMES.len()];
+    let steer_note = if app.queued_steers > 0 {
+        format!(" · {} steer queued", app.queued_steers)
+    } else {
+        String::new()
+    };
+
+    if let Some(active) = &app.active_stream
+        && !active.thinking.is_empty()
+        && !app.show_thinking
+    {
+        let line_count = active.thinking.lines().count().max(1);
+        let dur = format_thinking_duration(active.thinking_duration_ms());
+        if active.is_thinking_active() {
+            let preview_budget = inner_width.saturating_sub(42).clamp(16, 72);
+            let mut spans = vec![
+                Span::styled(
+                    format!(" {spin} thinking "),
+                    Style::default()
+                        .fg(theme.thinking)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("({line_count} lines{dur})"), theme.muted_style()),
+            ];
+            if let Some(preview) = latest_thinking_preview(&active.thinking, preview_budget) {
+                spans.push(Span::styled(
+                    format!(": {preview}"),
+                    Style::default()
+                        .fg(theme.thinking)
+                        .add_modifier(Modifier::ITALIC),
+                ));
+            }
+            spans.push(Span::styled(
+                format!("  (Ctrl+T to expand{steer_note} · Esc to abort)"),
+                theme.muted_style(),
+            ));
+            return Line::from(spans);
+        }
+
+        return Line::from(vec![
+            Span::styled(
+                format!(" {spin} working… "),
+                Style::default()
+                    .fg(theme.brand)
+                    .add_modifier(Modifier::ITALIC),
+            ),
+            Span::styled(
+                format!("(thought {line_count} lines{dur} · Ctrl+T to expand{steer_note} · Esc to abort)"),
+                theme.muted_style(),
+            ),
+        ]);
+    }
+
+    if app
+        .active_stream
+        .as_ref()
+        .is_some_and(ActiveStreamStep::is_thinking_active)
+    {
+        return Line::from(Span::styled(
+            format!(" {spin} thinking… (Ctrl+T to collapse{steer_note} · Esc to abort)"),
+            Style::default()
+                .fg(theme.thinking)
+                .add_modifier(Modifier::ITALIC),
+        ));
+    }
+
+    let label = if app.queued_steers > 0 {
+        format!(
+            " {spin} working… ({} steer queued · Esc to abort)",
+            app.queued_steers
+        )
+    } else {
+        format!(" {spin} working… (type to steer mid-turn · Esc to abort)")
+    };
+    Line::from(Span::styled(
+        label,
+        Style::default()
+            .fg(theme.brand)
+            .add_modifier(Modifier::ITALIC),
+    ))
+}
+
+fn format_thinking_duration(duration_ms: Option<u64>) -> String {
+    match duration_ms {
+        Some(ms) if ms >= 60_000 => {
+            let total_secs = ms / 1_000;
+            format!(" · {}m {}s", total_secs / 60, total_secs % 60)
+        }
+        Some(ms) if ms >= 1_000 => {
+            #[allow(clippy::cast_precision_loss)]
+            let secs = (ms as f64) / 1_000.0;
+            format!(" · {secs:.1}s")
+        }
+        Some(ms) if ms >= 100 => format!(" · {ms}ms"),
+        _ => String::new(),
+    }
+}
+
+fn latest_thinking_preview(thinking: &str, max_width: usize) -> Option<String> {
+    if max_width < 4 {
+        return None;
+    }
+    for raw in thinking.lines().rev() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("```")
+            || trimmed.starts_with("~~~")
+            || trimmed
+                .chars()
+                .all(|c| matches!(c, '-' | '_' | '=' | '*' | '─'))
+        {
+            continue;
+        }
+        let stripped = trimmed
+            .trim_start_matches(['#', '>', '-', '*', '•', ' '])
+            .trim_matches(['*', '_', '`'])
+            .trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        let collapsed: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !collapsed.is_empty() {
+            return Some(truncate_to_width(&collapsed, max_width));
+        }
+    }
+    None
 }
 
 fn render_queue_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
@@ -2724,5 +2900,234 @@ mod tests {
         terminal
             .draw(|f| render(f, &app))
             .expect("draw modal overlay on 14x7");
+    }
+
+    #[test]
+    fn interleaved_thinking_and_notices_do_not_split_streaming_assistant_lines() {
+        let mut app = sample_app(ThemeKind::Dark);
+        app.apply_agent_event(AgentEvent::TurnStarted {
+            turn_id: "t1".to_string(),
+            mode: TurnMode::Agent,
+        });
+
+        // Previous step finishes with a tool card.
+        app.apply_agent_event(AgentEvent::ToolStarted {
+            turn_id: "t1".to_string(),
+            tool_use_id: "c0".to_string(),
+            name: "bash".to_string(),
+            summary: "bash(check docs)".to_string(),
+        });
+        app.apply_agent_event(AgentEvent::ToolFinished {
+            turn_id: "t1".to_string(),
+            tool_use_id: "c0".to_string(),
+            name: "bash".to_string(),
+            is_error: false,
+            duration_ms: 251,
+            diff: None,
+            overflow_path: None,
+            images: Vec::new(),
+        });
+
+        // Next step interleaves ThinkingDelta mid-word inside MessageDelta.
+        app.apply_agent_event(AgentEvent::ThinkingDelta {
+            turn_id: "t1".to_string(),
+            text: "line1\nline2\n".to_string(),
+        });
+        app.apply_agent_event(AgentEvent::MessageDelta {
+            turn_id: "t1".to_string(),
+            text: "First, the harness self-test (documented control r".to_string(),
+        });
+        app.apply_agent_event(AgentEvent::ThinkingDelta {
+            turn_id: "t1".to_string(),
+            text: "**Checking edge typecheck**\n".to_string(),
+        });
+
+        // While thinking is actively streaming and collapsed, thinking renders in the
+        // transient working status row (with live preview) instead of splitting assistant text.
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|f| render(f, &app)).expect("draw active thinking");
+        let live_thinking_screen = buffer_text(&terminal);
+        assert!(
+            live_thinking_screen.contains("Checking edge typecheck"),
+            "expected live thinking preview in status row, got:\n{live_thinking_screen}"
+        );
+        assert!(
+            !live_thinking_screen.contains("▸ thinking"),
+            "active collapsed thinking must not insert inline transcript cards:\n{live_thinking_screen}"
+        );
+
+        // Resume assistant text mid-word and inject a mid-stream notice.
+        app.apply_agent_event(AgentEvent::MessageDelta {
+            turn_id: "t1".to_string(),
+            text: "un, all local) and the edge tests in parallel.".to_string(),
+        });
+        app.push_notice(NotifyLevel::Info, "Steer sent: keep going");
+        app.apply_agent_event(AgentEvent::MessageDelta {
+            turn_id: "t1".to_string(),
+            text: " Done.".to_string(),
+        });
+
+        terminal.draw(|f| render(f, &app)).expect("draw live text");
+        let live_text_screen = buffer_text(&terminal);
+        assert!(
+            live_text_screen.contains("documented control run, all local"),
+            "expected unbroken assistant sentence while streaming, got:\n{live_text_screen}"
+        );
+        assert!(
+            live_text_screen.contains("thought 3 lines"),
+            "expected transient thought summary in working row, got:\n{live_text_screen}"
+        );
+        assert_eq!(
+            live_text_screen.matches("◆ perturn").count(),
+            1,
+            "expected a single assistant header while streaming, got:\n{live_text_screen}"
+        );
+
+        // Pressing Ctrl+T mid-stream expands live thinking cleanly above the assistant block.
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        terminal.draw(|f| render(f, &app)).expect("draw live expanded");
+        let expanded_live = buffer_text(&terminal);
+        assert!(expanded_live.contains("Checking edge typecheck"));
+        assert!(expanded_live.contains("documented control run, all local"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+
+        // Committing the step flushes one Thinking entry + one Assistant entry to `transcript`.
+        app.apply_agent_event(AgentEvent::ContextUsage {
+            used_tokens: 1_000,
+            window_tokens: 200_000,
+        });
+        assert!(app.active_stream.is_none());
+        let tail = &app.transcript[app.transcript.len() - 2..];
+        assert!(matches!(
+            &tail[0],
+            TranscriptEntry::Thinking { text, .. } if text == "line1\nline2\n**Checking edge typecheck**\n"
+        ));
+        assert!(matches!(
+            &tail[1],
+            TranscriptEntry::Assistant { text }
+                if text == "First, the harness self-test (documented control run, all local) and the edge tests in parallel. Done."
+        ));
+    }
+
+    #[test]
+    fn thinking_after_text_inserts_above_and_resets_across_tool_steps() {
+        let mut app = sample_app(ThemeKind::Dark);
+        app.apply_agent_event(AgentEvent::TurnStarted {
+            turn_id: "t1".to_string(),
+            mode: TurnMode::Agent,
+        });
+        app.apply_agent_event(AgentEvent::MessageDelta {
+            turn_id: "t1".to_string(),
+            text: "Step one.".to_string(),
+        });
+        app.apply_agent_event(AgentEvent::ContextUsage {
+            used_tokens: 1_000,
+            window_tokens: 200_000,
+        });
+        app.apply_agent_event(AgentEvent::ToolStarted {
+            turn_id: "t1".to_string(),
+            tool_use_id: "c1".to_string(),
+            name: "bash".to_string(),
+            summary: "bash(run tests)".to_string(),
+        });
+        app.apply_agent_event(AgentEvent::ToolFinished {
+            turn_id: "t1".to_string(),
+            tool_use_id: "c1".to_string(),
+            name: "bash".to_string(),
+            is_error: false,
+            duration_ms: 42,
+            diff: None,
+            overflow_path: None,
+            images: Vec::new(),
+        });
+        // Even if text arrives before thinking on the next step, committing orders thinking
+        // above text and keeps step 1 and step 2 cleanly separated.
+        app.apply_agent_event(AgentEvent::MessageDelta {
+            turn_id: "t1".to_string(),
+            text: "All tests ".to_string(),
+        });
+        app.apply_agent_event(AgentEvent::ThinkingDelta {
+            turn_id: "t1".to_string(),
+            text: "verifying exit code".to_string(),
+        });
+        app.apply_agent_event(AgentEvent::MessageDelta {
+            turn_id: "t1".to_string(),
+            text: "passed.".to_string(),
+        });
+        app.apply_agent_event(AgentEvent::TurnSettled {
+            turn_id: "t1".to_string(),
+            usage: TokenUsage::default(),
+            aborted: false,
+        });
+
+        assert_eq!(app.transcript.len(), 4);
+        assert!(matches!(
+            &app.transcript[0],
+            TranscriptEntry::Assistant { text } if text == "Step one."
+        ));
+        assert!(matches!(
+            &app.transcript[1],
+            TranscriptEntry::ToolCard { tool_use_id, .. } if tool_use_id == "c1"
+        ));
+        assert!(matches!(
+            &app.transcript[2],
+            TranscriptEntry::Thinking { text, .. } if text == "verifying exit code"
+        ));
+        assert!(matches!(
+            &app.transcript[3],
+            TranscriptEntry::Assistant { text } if text == "All tests passed."
+        ));
+    }
+
+    #[test]
+    fn persisted_history_coalesces_interleaved_thinking_and_text_blocks() {
+        use perturn_protocol::{ContentBlock, Role};
+
+        let msg = Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Thinking {
+                    text: "part 1\n".to_string(),
+                    signature: None,
+                },
+                ContentBlock::Text {
+                    text: "documented control r".to_string(),
+                },
+                ContentBlock::Thinking {
+                    text: "part 2".to_string(),
+                    signature: None,
+                },
+                ContentBlock::Text {
+                    text: "un, all local".to_string(),
+                },
+            ],
+            timestamp: None,
+        };
+
+        let entries = TuiApp::messages_to_entries(&[msg], None);
+        assert_eq!(entries.len(), 2);
+        assert!(matches!(
+            &entries[0],
+            TranscriptEntry::Thinking { text, duration_ms: None } if text == "part 1\npart 2"
+        ));
+        assert!(matches!(
+            &entries[1],
+            TranscriptEntry::Assistant { text } if text == "documented control run, all local"
+        ));
+    }
+
+    #[test]
+    fn thinking_preview_and_duration_formatting_handle_markdown_and_bounds() {
+        assert_eq!(
+            latest_thinking_preview("intro\n\n## **Checking edge worker**\n```\n", 40).as_deref(),
+            Some("Checking edge worker")
+        );
+        assert_eq!(latest_thinking_preview("   \n---\n```\n", 40), None);
+        assert_eq!(format_thinking_duration(None), "");
+        assert_eq!(format_thinking_duration(Some(40)), "");
+        assert_eq!(format_thinking_duration(Some(350)), " · 350ms");
+        assert_eq!(format_thinking_duration(Some(3_240)), " · 3.2s");
+        assert_eq!(format_thinking_duration(Some(75_000)), " · 1m 15s");
     }
 }

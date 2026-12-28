@@ -57,8 +57,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub use app::{
-    ActiveOverlay, AppAction, AppInit, McpAppCommand, PluginAppCommand, ToolCardStatus,
-    TranscriptEntry, TuiApp,
+    ActiveOverlay, ActiveStreamStep, AppAction, AppInit, McpAppCommand, PluginAppCommand,
+    ToolCardStatus, TranscriptEntry, TuiApp,
 };
 pub use graphics::{GraphicsPreference, TerminalGraphicsProtocol, detect_graphics_protocol};
 pub use theme::{Theme, ThemeKind};

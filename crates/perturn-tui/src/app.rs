@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use perturn_core::{CheckpointRecord, DiscoveredSkill};
@@ -50,6 +51,36 @@ pub struct InlineImagePreview {
     pub lines: Vec<Line<'static>>,
 }
 
+/// Live streaming state for the currently in-flight LLM step, kept separate from
+/// committed `transcript` entries so interleaved thinking/text deltas and mid-turn
+/// notices can never split or jitter assistant output.
+#[derive(Debug, Clone, Default)]
+pub struct ActiveStreamStep {
+    pub thinking: String,
+    pub text: String,
+    pub thinking_accumulated: Duration,
+    pub thinking_segment_started_at: Option<Instant>,
+}
+
+impl ActiveStreamStep {
+    /// Returns `true` when the latest incoming delta in this step was thinking.
+    pub const fn is_thinking_active(&self) -> bool {
+        self.thinking_segment_started_at.is_some()
+    }
+
+    /// Total time spent actively receiving thinking deltas in this step (in ms).
+    pub fn thinking_duration_ms(&self) -> Option<u64> {
+        if self.thinking.is_empty() {
+            return None;
+        }
+        let live = self
+            .thinking_segment_started_at
+            .map_or(Duration::ZERO, |s| s.elapsed());
+        let total = self.thinking_accumulated.saturating_add(live);
+        Some(u64::try_from(total.as_millis()).unwrap_or(u64::MAX))
+    }
+}
+
 /// One chronological item rendered inside the scrollable transcript pane.
 #[derive(Debug, Clone)]
 pub enum TranscriptEntry {
@@ -59,6 +90,7 @@ pub enum TranscriptEntry {
     },
     Thinking {
         text: String,
+        duration_ms: Option<u64>,
     },
     Assistant {
         text: String,
@@ -307,6 +339,8 @@ pub struct TuiApp {
     pub compact_header: bool,
 
     pub transcript: Vec<TranscriptEntry>,
+    /// Currently streaming LLM step (uncommitted until step/turn/tool boundary).
+    pub active_stream: Option<ActiveStreamStep>,
     pub composer: Composer,
     pub workspace_files: Vec<String>,
     pub available_models: Vec<String>,
@@ -364,6 +398,7 @@ impl TuiApp {
             expand_tools: init.options.expand_tools,
             compact_header: init.options.compact_header,
             transcript: Vec::new(),
+            active_stream: None,
             composer: Composer::new(),
             workspace_files,
             available_models,
@@ -441,15 +476,48 @@ impl TuiApp {
                     });
                 }
                 Role::Assistant => {
+                    let mut step_thinking_idx: Option<usize> = None;
+                    let mut step_assistant_idx: Option<usize> = None;
                     for block in &msg.content {
                         match block {
                             ContentBlock::Thinking { text, .. } if !text.is_empty() => {
-                                out.push(TranscriptEntry::Thinking { text: text.clone() });
+                                if let Some(idx) = step_thinking_idx
+                                    && let Some(TranscriptEntry::Thinking { text: buf, .. }) =
+                                        out.get_mut(idx)
+                                {
+                                    buf.push_str(text);
+                                } else if let Some(a_idx) = step_assistant_idx {
+                                    out.insert(
+                                        a_idx,
+                                        TranscriptEntry::Thinking {
+                                            text: text.clone(),
+                                            duration_ms: None,
+                                        },
+                                    );
+                                    step_thinking_idx = Some(a_idx);
+                                    step_assistant_idx = Some(a_idx + 1);
+                                } else {
+                                    out.push(TranscriptEntry::Thinking {
+                                        text: text.clone(),
+                                        duration_ms: None,
+                                    });
+                                    step_thinking_idx = Some(out.len() - 1);
+                                }
                             }
                             ContentBlock::Text { text } if !text.is_empty() => {
-                                out.push(TranscriptEntry::Assistant { text: text.clone() });
+                                if let Some(idx) = step_assistant_idx
+                                    && let Some(TranscriptEntry::Assistant { text: buf }) =
+                                        out.get_mut(idx)
+                                {
+                                    buf.push_str(text);
+                                } else {
+                                    out.push(TranscriptEntry::Assistant { text: text.clone() });
+                                    step_assistant_idx = Some(out.len() - 1);
+                                }
                             }
                             ContentBlock::ToolUse { id, name, input } => {
+                                step_thinking_idx = None;
+                                step_assistant_idx = None;
                                 let summary = perturn_tools::summarize_tool_call(name, input);
                                 out.push(TranscriptEntry::ToolCard {
                                     tool_use_id: id.clone(),
@@ -517,7 +585,60 @@ impl TuiApp {
     /// Populates the visual transcript from persisted SQLite session [`Message`]s.
     pub fn load_history_messages(&mut self, messages: &[Message]) {
         self.transcript = Self::messages_to_entries(messages, Some(self.theme.bg));
+        self.discard_active_stream_step();
         self.scroll_from_bottom = 0;
+    }
+
+    fn discard_active_stream_step(&mut self) {
+        self.active_stream = None;
+    }
+
+    /// Commits the in-flight streaming step into `self.transcript` as one coalesced
+    /// `Thinking` entry (if any) followed by one `Assistant` entry (if any).
+    fn commit_active_stream_step(&mut self) {
+        let Some(mut step) = self.active_stream.take() else {
+            return;
+        };
+        if let Some(started) = step.thinking_segment_started_at.take() {
+            step.thinking_accumulated = step.thinking_accumulated.saturating_add(started.elapsed());
+        }
+        if !step.thinking.is_empty() {
+            let duration_ms =
+                Some(u64::try_from(step.thinking_accumulated.as_millis()).unwrap_or(u64::MAX));
+            self.transcript.push(TranscriptEntry::Thinking {
+                text: step.thinking,
+                duration_ms,
+            });
+        }
+        if !step.text.is_empty() {
+            self.transcript.push(TranscriptEntry::Assistant { text: step.text });
+        }
+    }
+
+    fn append_thinking_delta(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let step = self
+            .active_stream
+            .get_or_insert_with(ActiveStreamStep::default);
+        if step.thinking_segment_started_at.is_none() {
+            step.thinking_segment_started_at = Some(Instant::now());
+        }
+        step.thinking.push_str(text);
+    }
+
+    fn append_assistant_delta(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let step = self
+            .active_stream
+            .get_or_insert_with(ActiveStreamStep::default);
+        if let Some(started) = step.thinking_segment_started_at.take() {
+            step.thinking_accumulated = step.thinking_accumulated.saturating_add(started.elapsed());
+        }
+        step.text.push_str(text);
     }
 
     pub const fn is_startup_animating(&self) -> bool {
@@ -818,24 +939,17 @@ impl TuiApp {
     pub fn apply_agent_event(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::TurnStarted { mode, .. } => {
+                self.commit_active_stream_step();
                 self.is_working = true;
                 self.turn_mode = mode;
                 self.queued_steers = 0;
                 self.attention = AttentionState::Working;
             }
             AgentEvent::ThinkingDelta { text, .. } => {
-                if let Some(TranscriptEntry::Thinking { text: buf }) = self.transcript.last_mut() {
-                    buf.push_str(&text);
-                } else {
-                    self.transcript.push(TranscriptEntry::Thinking { text });
-                }
+                self.append_thinking_delta(&text);
             }
             AgentEvent::MessageDelta { text, .. } => {
-                if let Some(TranscriptEntry::Assistant { text: buf }) = self.transcript.last_mut() {
-                    buf.push_str(&text);
-                } else {
-                    self.transcript.push(TranscriptEntry::Assistant { text });
-                }
+                self.append_assistant_delta(&text);
             }
             AgentEvent::ToolStarted {
                 tool_use_id,
@@ -843,6 +957,7 @@ impl TuiApp {
                 summary,
                 ..
             } => {
+                self.commit_active_stream_step();
                 self.transcript.push(TranscriptEntry::ToolCard {
                     tool_use_id,
                     name,
@@ -857,6 +972,7 @@ impl TuiApp {
             AgentEvent::ToolProgress {
                 tool_use_id, chunk, ..
             } => {
+                self.commit_active_stream_step();
                 if let Some(TranscriptEntry::ToolCard { progress, .. }) =
                     self.transcript.iter_mut().rev().find(|e| {
                         matches!(e, TranscriptEntry::ToolCard { tool_use_id: id, .. } if id == &tool_use_id)
@@ -906,6 +1022,7 @@ impl TuiApp {
                     })
                     .collect();
 
+                self.commit_active_stream_step();
                 if let Some(TranscriptEntry::ToolCard {
                     status: st,
                     diff: d,
@@ -942,6 +1059,7 @@ impl TuiApp {
                 used_tokens,
                 window_tokens,
             } => {
+                self.commit_active_stream_step();
                 self.context_used = used_tokens;
                 if window_tokens > 0 {
                     self.context_window = window_tokens;
@@ -966,6 +1084,7 @@ impl TuiApp {
                 bytes_saved,
                 ..
             } => {
+                self.commit_active_stream_step();
                 self.push_notice(
                     NotifyLevel::Info,
                     format!(
@@ -1024,6 +1143,7 @@ impl TuiApp {
                 }
             }
             AgentEvent::TurnSettled { usage, aborted, .. } => {
+                self.commit_active_stream_step();
                 self.is_working = false;
                 self.queued_steers = 0;
                 self.attention = AttentionState::Idle;
@@ -1050,6 +1170,7 @@ impl TuiApp {
                 }
             }
             AgentEvent::Error { message, .. } => {
+                self.commit_active_stream_step();
                 self.is_working = false;
                 self.attention = AttentionState::Idle;
                 self.push_notice(NotifyLevel::Error, message);
@@ -1994,6 +2115,7 @@ impl TuiApp {
             return None;
         }
         let next = self.queued_followups.remove(0);
+        self.commit_active_stream_step();
         self.transcript.push(TranscriptEntry::User {
             text: next.clone(),
             images: Vec::new(),
@@ -2062,6 +2184,7 @@ impl TuiApp {
             blocks.push(img.block);
         }
 
+        self.commit_active_stream_step();
         self.transcript.push(TranscriptEntry::User {
             text: trimmed.to_string(),
             images: previews,
@@ -2212,6 +2335,7 @@ impl TuiApp {
                     return Vec::new();
                 }
                 let prompt = "Inspect this repository (README, build manifests, directory layout, tests, and linters) and create or update a concise `AGENTS.md` at the workspace root documenting the project overview, key directories, build/test/lint commands, and coding conventions. Keep it practical and under 120 lines.";
+                self.commit_active_stream_step();
                 self.transcript.push(TranscriptEntry::User {
                     text: "/init".to_string(),
                     images: Vec::new(),
@@ -2236,6 +2360,7 @@ impl TuiApp {
                 let prompt = format!(
                     "Run `{diff_cmd}` and provide a concise code review of the changes: highlight bugs, security issues, edge cases, or missing tests with exact file paths and line numbers."
                 );
+                self.commit_active_stream_step();
                 self.transcript.push(TranscriptEntry::User {
                     text: match diff_target {
                         Some(base) => format!("/review {base}"),
@@ -2388,6 +2513,7 @@ impl TuiApp {
                     return Vec::new();
                 }
                 self.transcript.clear();
+                self.discard_active_stream_step();
                 self.subagents.clear();
                 self.subagent_bar_focused = false;
                 self.queued_followups.clear();
@@ -2491,6 +2617,7 @@ impl TuiApp {
                     }
                     let arg_str = rest.join(" ");
                     let expanded = pcmd.render_prompt(&arg_str);
+                    self.commit_active_stream_step();
                     self.transcript.push(TranscriptEntry::User {
                         text: format!("/{} {arg_str}", pcmd.name).trim().to_string(),
                         images: Vec::new(),
@@ -2512,6 +2639,7 @@ impl TuiApp {
                         return Vec::new();
                     }
                     let arg_str = rest.join(" ");
+                    self.commit_active_stream_step();
                     self.transcript.push(TranscriptEntry::User {
                         text: format!("/{} {arg_str}", skill.name).trim().to_string(),
                         images: Vec::new(),
