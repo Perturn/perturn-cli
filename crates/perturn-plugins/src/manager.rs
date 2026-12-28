@@ -29,7 +29,7 @@ use crate::claude_compat::{
 use crate::hooks::PluginCommandHook;
 use crate::manifest::{
     PluginCapabilities, PluginManifest, PluginPinStatus, PluginPinStore, compute_plugin_digest,
-    expand_command_prompt, plugin_id_slug,
+    expand_command_prompt, plugin_id_slug, read_contained_non_symlink,
 };
 use crate::official::{PluginTemplate, install_official_plugin, scaffold_plugin};
 use crate::rpc_plugin::RpcPluginClient;
@@ -725,11 +725,11 @@ impl PluginManager {
             };
             for cmd in &manifest.commands {
                 let prompt_path = plugin.dir.join(&cmd.prompt_file);
-                let Ok(raw) = fs::read_to_string(&prompt_path) else {
+                let Ok(raw) = read_contained_non_symlink(&plugin.dir, &prompt_path) else {
                     warn!(
                         plugin = %plugin.id,
                         file = %prompt_path.display(),
-                        "skipping command with unreadable prompt_file"
+                        "skipping command with unreadable or symlinked prompt_file"
                     );
                     continue;
                 };
@@ -757,11 +757,11 @@ impl PluginManager {
             };
             for agent in &manifest.agents {
                 let prompt_path = plugin.dir.join(&agent.prompt_file);
-                let Ok(raw) = fs::read_to_string(&prompt_path) else {
+                let Ok(raw) = read_contained_non_symlink(&plugin.dir, &prompt_path) else {
                     warn!(
                         plugin = %plugin.id,
                         file = %prompt_path.display(),
-                        "skipping agent with unreadable prompt_file"
+                        "skipping agent with unreadable or symlinked prompt_file"
                     );
                     continue;
                 };
@@ -792,7 +792,7 @@ impl PluginManager {
             };
             for theme in &manifest.themes {
                 let path = plugin.dir.join(&theme.file);
-                let Ok(raw_toml) = fs::read_to_string(&path) else {
+                let Ok(raw_toml) = read_contained_non_symlink(&plugin.dir, &path) else {
                     continue;
                 };
                 out.push(PluginThemeDef {
@@ -1311,12 +1311,15 @@ type ParsedPluginTuple = (
 );
 
 fn parse_plugin_dir(dir: &Path) -> (PluginFormat, Result<ParsedPluginTuple, PluginError>) {
-    if dir.join("plugin.toml").is_file() {
-        let res = PluginManifest::load_from_file(&dir.join("plugin.toml")).map(|m| {
-            let rules = discover_plugin_rules(dir, &m.plugin.id);
-            let skills = discover_plugin_skills(dir);
-            (m, rules, skills)
-        });
+    let toml_path = dir.join("plugin.toml");
+    if toml_path.is_file() {
+        let res = read_contained_non_symlink(dir, &toml_path)
+            .and_then(|raw| PluginManifest::parse_toml(&raw))
+            .map(|m| {
+                let rules = discover_plugin_rules(dir, &m.plugin.id);
+                let skills = discover_plugin_skills(dir);
+                (m, rules, skills)
+            });
         (PluginFormat::PerturnToml, res)
     } else if is_claude_plugin_dir(dir) {
         let res = load_claude_compat_plugin(dir).map(|r| (r.manifest, r.rules, r.skills));

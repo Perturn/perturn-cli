@@ -8,6 +8,7 @@
 //! - The `AgentSession` actor processes turns, session switches, forks, and queued follow-ups sequentially.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,7 +30,10 @@ use perturn_session::SqliteSessionStore;
 use perturn_tools::{Tool, ToolContext, ToolError, ToolOutput, ToolSpec, UiPromptHandler};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _,
+    BufReader,
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -38,6 +42,8 @@ use crate::agent::AgentSession;
 use crate::hooks::{AgentHook, BeforeToolOutcome, BeforeTurnOutcome};
 
 const HOST_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+const UI_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 /// Runs the bidirectional JSON-RPC v2 server on process `stdin` / `stdout`.
 pub async fn run_rpc_stdio(session: AgentSession) -> std::io::Result<()> {
@@ -52,6 +58,7 @@ struct RpcTransport {
     next_host_id: AtomicU64,
     pending_host_calls: Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>,
     pending_ui: Mutex<HashMap<String, oneshot::Sender<Option<UiResponse>>>>,
+    inbound_closed: AtomicBool,
 }
 
 impl RpcTransport {
@@ -61,6 +68,7 @@ impl RpcTransport {
             next_host_id: AtomicU64::new(1),
             pending_host_calls: Mutex::new(HashMap::new()),
             pending_ui: Mutex::new(HashMap::new()),
+            inbound_closed: AtomicBool::new(false),
         }
     }
 
@@ -79,25 +87,68 @@ impl RpcTransport {
         }
     }
 
+    fn cancel_all_pending(&self) {
+        if let Ok(mut guard) = self.pending_host_calls.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.pending_ui.lock() {
+            guard.clear();
+        }
+    }
+
+    fn mark_inbound_closed(&self) {
+        self.inbound_closed.store(true, Ordering::SeqCst);
+        self.cancel_all_pending();
+    }
+
+    fn is_inbound_closed(&self) -> bool {
+        self.inbound_closed.load(Ordering::SeqCst)
+    }
+
+    fn remove_pending_host_call(&self, id: u64) {
+        if let Ok(mut guard) = self.pending_host_calls.lock() {
+            guard.remove(&id);
+        }
+    }
+
+    fn remove_pending_ui(&self, id: &str) {
+        if let Ok(mut guard) = self.pending_ui.lock() {
+            guard.remove(id);
+        }
+    }
+
     fn send_response(&self, resp: &RpcResponse) {
         if let Ok(line) = serde_json::to_string(resp) {
             let _ = self.send_raw(line);
         }
     }
 
-    fn send_notification(&self, req: &RpcRequest) {
-        if let Ok(line) = serde_json::to_string(req) {
-            let _ = self.send_raw(line);
-        }
+    fn send_notification(&self, req: &RpcRequest) -> bool {
+        serde_json::to_string(req).is_ok_and(|line| self.send_raw(line))
     }
 
-    /// Sends a Core → Host JSON-RPC request and awaits the correlated response.
-    async fn call_host(&self, method: &str, params: Value) -> Result<Value, RpcError> {
-        let id = self.next_host_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
-        if let Ok(mut guard) = self.pending_host_calls.lock() {
-            guard.insert(id, tx);
+    /// Sends a Core → Host JSON-RPC request and awaits the correlated response,
+    /// aborting promptly on cancellation, timeout, or transport close.
+    async fn call_host(
+        &self,
+        method: &str,
+        params: Value,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Value, RpcError> {
+        if self.is_inbound_closed() {
+            return Err(RpcError::new(
+                error_codes::HOST_CALL_FAILED,
+                "RPC inbound stream closed before host call",
+            ));
         }
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(RpcError::new(
+                error_codes::HOST_CALL_FAILED,
+                "host call cancelled",
+            ));
+        }
+
+        let id = self.next_host_id.fetch_add(1, Ordering::SeqCst);
         let req = RpcRequest::request(json!(id), method, params);
         let line = serde_json::to_string(&req).map_err(|e| {
             RpcError::new(
@@ -105,27 +156,47 @@ impl RpcTransport {
                 format!("encode host call: {e}"),
             )
         })?;
+
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut guard) = self.pending_host_calls.lock() {
+            guard.insert(id, tx);
+        }
         if !self.send_raw(line) {
+            self.remove_pending_host_call(id);
             return Err(RpcError::new(
                 error_codes::HOST_CALL_FAILED,
                 "RPC output channel closed before host call",
             ));
         }
 
-        match tokio::time::timeout(HOST_CALL_TIMEOUT, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(RpcError::new(
-                error_codes::HOST_CALL_FAILED,
-                "host closed channel without replying",
-            )),
-            Err(_) => {
-                if let Ok(mut guard) = self.pending_host_calls.lock() {
-                    guard.remove(&id);
-                }
+        let cancel_fut = async {
+            match cancel {
+                Some(tok) => tok.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+
+        tokio::select! {
+            () = cancel_fut => {
+                self.remove_pending_host_call(id);
                 Err(RpcError::new(
                     error_codes::HOST_CALL_FAILED,
-                    format!("host call '{method}' timed out"),
+                    format!("host call '{method}' cancelled"),
                 ))
+            }
+            res = tokio::time::timeout(HOST_CALL_TIMEOUT, rx) => match res {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(_)) => Err(RpcError::new(
+                    error_codes::HOST_CALL_FAILED,
+                    "host closed channel without replying",
+                )),
+                Err(_) => {
+                    self.remove_pending_host_call(id);
+                    Err(RpcError::new(
+                        error_codes::HOST_CALL_FAILED,
+                        format!("host call '{method}' timed out"),
+                    ))
+                }
             }
         }
     }
@@ -172,6 +243,7 @@ impl RpcTransport {
 /// Bridges core interactive `UiRequest`s over the JSON-RPC stream (`ui.request` -> `ui.respond`).
 struct RpcUiHandler {
     transport: Arc<RpcTransport>,
+    active_cancel: Arc<Mutex<Option<CancellationToken>>>,
 }
 
 #[async_trait]
@@ -184,22 +256,51 @@ impl UiPromptHandler for RpcUiHandler {
             UiRequest::Notify { .. } => None,
         };
 
-        let rx = if let Some(id) = req_id {
-            let (tx, rx) = oneshot::channel();
-            if let Ok(mut guard) = self.transport.pending_ui.lock() {
-                guard.insert(id, tx);
-            }
-            Some(rx)
-        } else {
-            None
+        let Some(id) = req_id else {
+            let note = agent_event_to_notification(&AgentEvent::UiRequest { request });
+            let _ = self.transport.send_notification(&note);
+            return None;
         };
 
-        let note = agent_event_to_notification(&AgentEvent::UiRequest { request });
-        self.transport.send_notification(&note);
+        if self.transport.is_inbound_closed() {
+            return None;
+        }
+        let cancel = self.active_cancel.lock().ok().and_then(|g| g.clone());
+        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return None;
+        }
 
-        match rx {
-            Some(rx) => rx.await.ok().flatten(),
-            None => None,
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut guard) = self.transport.pending_ui.lock() {
+            guard.insert(id.clone(), tx);
+        }
+
+        let note = agent_event_to_notification(&AgentEvent::UiRequest { request });
+        if !self.transport.send_notification(&note) {
+            self.transport.remove_pending_ui(&id);
+            return None;
+        }
+
+        let cancel_fut = async {
+            match cancel.as_ref() {
+                Some(tok) => tok.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+
+        tokio::select! {
+            () = cancel_fut => {
+                self.transport.remove_pending_ui(&id);
+                None
+            }
+            res = tokio::time::timeout(UI_REQUEST_TIMEOUT, rx) => match res {
+                Ok(Ok(reply)) => reply,
+                Ok(Err(_)) => None,
+                Err(_) => {
+                    self.transport.remove_pending_ui(&id);
+                    None
+                }
+            }
         }
     }
 }
@@ -231,7 +332,7 @@ impl Tool for HostProxyTool {
 
         let raw = self
             .transport
-            .call_host("host.invoke_tool", params)
+            .call_host("host.invoke_tool", params, Some(&ctx.cancel))
             .await
             .map_err(|e| {
                 ToolError::Execution(format!("host tool '{}': {}", self.spec.name, e.message))
@@ -252,13 +353,18 @@ impl Tool for HostProxyTool {
 struct RpcHostHookPlugin {
     subscribed: Mutex<HashSet<HookPoint>>,
     transport: Arc<RpcTransport>,
+    active_cancel: Arc<Mutex<Option<CancellationToken>>>,
 }
 
 impl RpcHostHookPlugin {
-    fn new(transport: Arc<RpcTransport>) -> Self {
+    fn new(
+        transport: Arc<RpcTransport>,
+        active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    ) -> Self {
         Self {
             subscribed: Mutex::new(HashSet::new()),
             transport,
+            active_cancel,
         }
     }
 
@@ -277,18 +383,42 @@ impl RpcHostHookPlugin {
             .is_ok_and(|guard| guard.contains(&point))
     }
 
-    async fn invoke(&self, hook: HookPoint, payload: Value) -> Option<HostHookDecision> {
+    async fn invoke(
+        &self,
+        hook: HookPoint,
+        payload: Value,
+        cancellable: bool,
+    ) -> Result<Option<HostHookDecision>, String> {
         if !self.is_subscribed(hook) {
-            return None;
+            return Ok(None);
         }
-        let params = serde_json::to_value(HostInvokeHookParams { hook, payload }).ok()?;
+        let params = serde_json::to_value(HostInvokeHookParams { hook, payload })
+            .map_err(|e| format!("encode host hook '{hook:?}': {e}"))?;
+        let cancel_tok = if cancellable {
+            self.active_cancel.lock().ok().and_then(|g| g.clone())
+        } else {
+            None
+        };
         let raw = self
             .transport
-            .call_host("host.invoke_hook", params)
+            .call_host("host.invoke_hook", params, cancel_tok.as_ref())
             .await
-            .ok()?;
-        serde_json::from_value::<HostHookDecision>(raw).ok()
+            .map_err(|e| format!("host hook '{hook:?}' failed: {}", e.message))?;
+        let decision: HostHookDecision = serde_json::from_value(raw)
+            .map_err(|e| format!("decode host hook '{hook:?}' decision: {e}"))?;
+        Ok(Some(decision))
     }
+}
+
+fn is_host_block_action(action: &str) -> bool {
+    matches!(
+        action.trim().to_ascii_lowercase().as_str(),
+        "block" | "deny"
+    )
+}
+
+fn is_host_modify_action(action: &str) -> bool {
+    action.trim().eq_ignore_ascii_case("modify")
 }
 
 #[async_trait]
@@ -299,7 +429,7 @@ impl AgentHook for RpcHostHookPlugin {
         user_text: &str,
         mode: &TurnMode,
     ) -> BeforeTurnOutcome {
-        let Some(decision) = self
+        match self
             .invoke(
                 HookPoint::BeforeTurn,
                 json!({
@@ -307,18 +437,23 @@ impl AgentHook for RpcHostHookPlugin {
                     "user_text": user_text,
                     "mode": mode,
                 }),
+                true,
             )
             .await
-        else {
-            return BeforeTurnOutcome::default();
-        };
-        BeforeTurnOutcome {
-            block_reason: (decision.action == "block").then(|| {
-                decision
-                    .reason
-                    .unwrap_or_else(|| "blocked by host".to_string())
-            }),
-            system_note: decision.system_note,
+        {
+            Ok(None) => BeforeTurnOutcome::default(),
+            Ok(Some(decision)) => BeforeTurnOutcome {
+                block_reason: is_host_block_action(&decision.action).then(|| {
+                    decision
+                        .reason
+                        .unwrap_or_else(|| "blocked by host".to_string())
+                }),
+                system_note: decision.system_note,
+            },
+            Err(err) => BeforeTurnOutcome {
+                block_reason: Some(err),
+                system_note: None,
+            },
         }
     }
 
@@ -329,7 +464,7 @@ impl AgentHook for RpcHostHookPlugin {
         input: &Value,
         mode: &TurnMode,
     ) -> BeforeToolOutcome {
-        let Some(decision) = self
+        match self
             .invoke(
                 HookPoint::BeforeToolCall,
                 json!({
@@ -338,20 +473,25 @@ impl AgentHook for RpcHostHookPlugin {
                     "input": input,
                     "mode": mode,
                 }),
+                true,
             )
             .await
-        else {
-            return BeforeToolOutcome::default();
-        };
-        BeforeToolOutcome {
-            block_reason: (decision.action == "block").then(|| {
-                decision
-                    .reason
-                    .unwrap_or_else(|| "blocked by host".to_string())
-            }),
-            modified_input: (decision.action == "modify")
-                .then_some(decision.modified_input)
-                .flatten(),
+        {
+            Ok(None) => BeforeToolOutcome::default(),
+            Ok(Some(decision)) => BeforeToolOutcome {
+                block_reason: is_host_block_action(&decision.action).then(|| {
+                    decision
+                        .reason
+                        .unwrap_or_else(|| "blocked by host".to_string())
+                }),
+                modified_input: is_host_modify_action(&decision.action)
+                    .then_some(decision.modified_input)
+                    .flatten(),
+            },
+            Err(err) => BeforeToolOutcome {
+                block_reason: Some(err),
+                modified_input: None,
+            },
         }
     }
 
@@ -366,6 +506,7 @@ impl AgentHook for RpcHostHookPlugin {
                     "content": output.content,
                     "diff": output.diff,
                 }),
+                true,
             )
             .await;
     }
@@ -380,6 +521,7 @@ impl AgentHook for RpcHostHookPlugin {
                     "usage": usage,
                     "aborted": aborted,
                 }),
+                false,
             )
             .await;
     }
@@ -392,8 +534,11 @@ impl AgentHook for RpcHostHookPlugin {
                     "session_id": session_id,
                     "workspace": workspace,
                 }),
+                false,
             )
-            .await?;
+            .await
+            .ok()
+            .flatten()?;
         decision.system_note
     }
 
@@ -403,7 +548,7 @@ impl AgentHook for RpcHostHookPlugin {
         message_count: usize,
         used_tokens: usize,
     ) -> crate::hooks::PreCompactOutcome {
-        let Some(decision) = self
+        match self
             .invoke(
                 HookPoint::PreCompact,
                 json!({
@@ -411,18 +556,23 @@ impl AgentHook for RpcHostHookPlugin {
                     "message_count": message_count,
                     "used_tokens": used_tokens,
                 }),
+                true,
             )
             .await
-        else {
-            return crate::hooks::PreCompactOutcome::default();
-        };
-        crate::hooks::PreCompactOutcome {
-            block_reason: (decision.action == "block").then(|| {
-                decision
-                    .reason
-                    .unwrap_or_else(|| "blocked by host".to_string())
-            }),
-            custom_instructions: decision.system_note,
+        {
+            Ok(None) => crate::hooks::PreCompactOutcome::default(),
+            Ok(Some(decision)) => crate::hooks::PreCompactOutcome {
+                block_reason: is_host_block_action(&decision.action).then(|| {
+                    decision
+                        .reason
+                        .unwrap_or_else(|| "blocked by host".to_string())
+                }),
+                custom_instructions: decision.custom_instructions.or(decision.system_note),
+            },
+            Err(err) => crate::hooks::PreCompactOutcome {
+                block_reason: Some(err),
+                custom_instructions: None,
+            },
         }
     }
 
@@ -442,6 +592,7 @@ impl AgentHook for RpcHostHookPlugin {
                     "messages_after": messages_after,
                     "summary": summary,
                 }),
+                false,
             )
             .await;
     }
@@ -454,6 +605,7 @@ impl AgentHook for RpcHostHookPlugin {
                     "session_id": session_id,
                     "reason": reason,
                 }),
+                false,
             )
             .await;
     }
@@ -474,6 +626,7 @@ impl AgentHook for RpcHostHookPlugin {
                     "succeeded": succeeded,
                     "summary": summary,
                 }),
+                false,
             )
             .await;
     }
@@ -483,6 +636,11 @@ struct QueuedTurn {
     blocks: Vec<ContentBlock>,
     mode: TurnMode,
     model_override: Option<String>,
+}
+
+struct TurnQueueState {
+    is_working: bool,
+    follow_ups: VecDeque<QueuedTurn>,
 }
 
 enum ActorCmd {
@@ -511,14 +669,16 @@ enum ActorCmd {
     ListModels {
         reply: oneshot::Sender<(String, String, Vec<String>)>,
     },
-    Shutdown,
+    Shutdown {
+        reason: &'static str,
+    },
 }
 
 /// Runs the bidirectional JSON-RPC v2 server over arbitrary async `reader` and `writer` streams.
 #[allow(clippy::too_many_lines)]
 pub async fn run_rpc_stream<R, W>(
     mut session: AgentSession,
-    reader: R,
+    mut reader: R,
     mut writer: W,
 ) -> std::io::Result<()>
 where
@@ -538,13 +698,18 @@ where
         }
     });
 
+    let active_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
     let transport = Arc::new(RpcTransport::new(out_tx));
     let ui_handler = Arc::new(RpcUiHandler {
         transport: Arc::clone(&transport),
+        active_cancel: Arc::clone(&active_cancel),
     });
     session.set_ui_handler(Some(ui_handler));
 
-    let host_hook_plugin = Arc::new(RpcHostHookPlugin::new(Arc::clone(&transport)));
+    let host_hook_plugin = Arc::new(RpcHostHookPlugin::new(
+        Arc::clone(&transport),
+        Arc::clone(&active_cancel),
+    ));
     session
         .hooks()
         .register(Arc::clone(&host_hook_plugin) as Arc<dyn AgentHook>);
@@ -556,11 +721,12 @@ where
     let provider = session.provider().to_string();
     let active_model = Arc::new(Mutex::new(session.model().to_string()));
     let active_session_id = Arc::new(Mutex::new(session.session_id()));
-    let is_working = Arc::new(AtomicBool::new(false));
+    let turn_state = Arc::new(Mutex::new(TurnQueueState {
+        is_working: false,
+        follow_ups: VecDeque::new(),
+    }));
     let attention = Arc::new(Mutex::new(AttentionState::Idle));
-    let follow_ups: Arc<Mutex<VecDeque<QueuedTurn>>> = Arc::new(Mutex::new(VecDeque::new()));
     let host_commands: Arc<Mutex<Vec<HostCommandSpec>>> = Arc::new(Mutex::new(Vec::new()));
-    let active_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
     let ev_transport = Arc::clone(&transport);
@@ -577,14 +743,13 @@ where
                 continue;
             }
             let note = agent_event_to_notification(&ev);
-            ev_transport.send_notification(&note);
+            let _ = ev_transport.send_notification(&note);
         }
     });
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ActorCmd>();
-    let actor_working = Arc::clone(&is_working);
+    let actor_turn_state = Arc::clone(&turn_state);
     let actor_attention = Arc::clone(&attention);
-    let actor_follow_ups = Arc::clone(&follow_ups);
     let actor_cancel = Arc::clone(&active_cancel);
     let actor_session_id = Arc::clone(&active_session_id);
     let actor_model = Arc::clone(&active_model);
@@ -592,7 +757,6 @@ where
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
                 ActorCmd::RunTurn { turn, cancel } => {
-                    actor_working.store(true, Ordering::SeqCst);
                     let mut next_turn = Some(turn);
                     let mut cur_cancel = cancel;
                     while let Some(t) = next_turn {
@@ -605,18 +769,27 @@ where
                         let _ = session
                             .run_turn_with_blocks(t.blocks, t.mode, cur_cancel.clone(), &ev_tx)
                             .await;
-                        next_turn = actor_follow_ups.lock().ok().and_then(|mut q| q.pop_front());
-                        if next_turn.is_some() {
-                            cur_cancel = CancellationToken::new();
-                            if let Ok(mut g) = actor_cancel.lock() {
-                                *g = Some(cur_cancel.clone());
+                        next_turn = if let Ok(mut st) = actor_turn_state.lock() {
+                            if let Some(queued) = st.follow_ups.pop_front() {
+                                cur_cancel = CancellationToken::new();
+                                if let Ok(mut g) = actor_cancel.lock() {
+                                    *g = Some(cur_cancel.clone());
+                                }
+                                Some(queued)
+                            } else {
+                                st.is_working = false;
+                                if let Ok(mut g) = actor_cancel.lock() {
+                                    *g = None;
+                                }
+                                None
                             }
-                        }
+                        } else {
+                            if let Ok(mut g) = actor_cancel.lock() {
+                                *g = None;
+                            }
+                            None
+                        };
                     }
-                    if let Ok(mut g) = actor_cancel.lock() {
-                        *g = None;
-                    }
-                    actor_working.store(false, Ordering::SeqCst);
                 }
                 ActorCmd::GetState { reply } => {
                     let att = actor_attention
@@ -627,7 +800,7 @@ where
                         provider: session.provider().to_string(),
                         model: session.model().to_string(),
                         workspace: session.workspace().to_string_lossy().into_owned(),
-                        is_working: actor_working.load(Ordering::SeqCst),
+                        is_working: is_turn_working(&actor_turn_state),
                         message_count: session.messages().len(),
                         attention: att,
                         context_budget: session.context_budget(&TurnMode::Agent),
@@ -675,13 +848,36 @@ where
                         models,
                     ));
                 }
-                ActorCmd::Shutdown => break,
+                ActorCmd::Shutdown { reason } => {
+                    session.notify_stop(reason).await;
+                    break;
+                }
             }
         }
     });
 
-    let mut lines = reader.lines();
-    while let Some(line) = lines.next_line().await? {
+    let mut saw_shutdown = false;
+    let mut read_err: Option<std::io::Error> = None;
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_FRAME_BYTES).await {
+            Ok(BoundedLine::Line(l)) => l,
+            Ok(BoundedLine::TooLong) => {
+                transport.send_response(&RpcResponse::err(
+                    Value::Null,
+                    RpcError::new(
+                        error_codes::INVALID_REQUEST,
+                        format!("JSON-RPC frame exceeds {MAX_FRAME_BYTES} byte limit"),
+                    ),
+                ));
+                continue;
+            }
+            Ok(BoundedLine::Eof) => break,
+            Err(err) => {
+                read_err = Some(err);
+                break;
+            }
+        };
+
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -712,8 +908,7 @@ where
                         host_hook_plugin: &host_hook_plugin,
                         host_commands: &host_commands,
                         active_session_id: &active_session_id,
-                        is_working: &is_working,
-                        follow_ups: &follow_ups,
+                        turn_state: &turn_state,
                         active_cancel: &active_cancel,
                         provider: &provider,
                         active_model: &active_model,
@@ -722,13 +917,16 @@ where
                 )
                 .await;
 
-                if let Some(req_id) = id {
-                    match outcome {
+                if let RpcDispatchResult::Reply(reply) = outcome
+                    && let Some(req_id) = id
+                {
+                    match reply {
                         Ok(val) => transport.send_response(&RpcResponse::ok(req_id, val)),
                         Err(err) => transport.send_response(&RpcResponse::err(req_id, err)),
                     }
                 }
                 if should_shutdown {
+                    saw_shutdown = true;
                     break;
                 }
             }
@@ -740,12 +938,34 @@ where
     {
         c.cancel();
     }
-    let _ = cmd_tx.send(ActorCmd::Shutdown);
+    transport.mark_inbound_closed();
+    let stop_reason = if saw_shutdown {
+        "rpc_shutdown"
+    } else {
+        "rpc_eof"
+    };
+    let _ = cmd_tx.send(ActorCmd::Shutdown {
+        reason: stop_reason,
+    });
+    drop(cmd_tx);
     let _ = actor_task.await;
     let _ = event_forwarder.await;
     transport.close();
     let _ = writer_task.await;
+
+    if let Some(err) = read_err {
+        return Err(err);
+    }
     Ok(())
+}
+
+fn is_turn_working(state: &Arc<Mutex<TurnQueueState>>) -> bool {
+    state.lock().is_ok_and(|g| g.is_working)
+}
+
+enum RpcDispatchResult {
+    Reply(Result<Value, RpcError>),
+    Deferred,
 }
 
 struct RpcDispatchCtx<'a> {
@@ -757,8 +977,7 @@ struct RpcDispatchCtx<'a> {
     host_hook_plugin: &'a Arc<RpcHostHookPlugin>,
     host_commands: &'a Arc<Mutex<Vec<HostCommandSpec>>>,
     active_session_id: &'a Arc<Mutex<Uuid>>,
-    is_working: &'a Arc<AtomicBool>,
-    follow_ups: &'a Arc<Mutex<VecDeque<QueuedTurn>>>,
+    turn_state: &'a Arc<Mutex<TurnQueueState>>,
     active_cancel: &'a Arc<Mutex<Option<CancellationToken>>>,
     provider: &'a str,
     active_model: &'a Arc<Mutex<String>>,
@@ -766,7 +985,63 @@ struct RpcDispatchCtx<'a> {
 }
 
 #[allow(clippy::too_many_lines)]
-async fn handle_rpc_request(req: &RpcRequest, ctx: &RpcDispatchCtx<'_>) -> Result<Value, RpcError> {
+async fn handle_rpc_request(req: &RpcRequest, ctx: &RpcDispatchCtx<'_>) -> RpcDispatchResult {
+    match req.method.as_str() {
+        "session.state" if is_turn_working(ctx.turn_state) => {
+            let (tx, rx) = oneshot::channel();
+            let _ = ctx.cmd_tx.send(ActorCmd::GetState { reply: tx });
+            if let Some(req_id) = req.id.clone() {
+                let transport = Arc::clone(ctx.transport);
+                tokio::spawn(async move {
+                    let resp = match rx.await {
+                        Ok(state) => match to_json(state) {
+                            Ok(val) => RpcResponse::ok(req_id, val),
+                            Err(err) => RpcResponse::err(req_id, err),
+                        },
+                        Err(_) => RpcResponse::err(
+                            req_id,
+                            RpcError::new(error_codes::INTERNAL_ERROR, "session actor closed"),
+                        ),
+                    };
+                    transport.send_response(&resp);
+                });
+            }
+            RpcDispatchResult::Deferred
+        }
+        "model.list" if is_turn_working(ctx.turn_state) => {
+            let (tx, rx) = oneshot::channel();
+            let _ = ctx.cmd_tx.send(ActorCmd::ListModels { reply: tx });
+            if let Some(req_id) = req.id.clone() {
+                let transport = Arc::clone(ctx.transport);
+                tokio::spawn(async move {
+                    let resp = match rx.await {
+                        Ok((provider, active, models)) => RpcResponse::ok(
+                            req_id,
+                            json!({
+                                "provider": provider,
+                                "active": active,
+                                "models": models,
+                            }),
+                        ),
+                        Err(_) => RpcResponse::err(
+                            req_id,
+                            RpcError::new(error_codes::INTERNAL_ERROR, "session actor closed"),
+                        ),
+                    };
+                    transport.send_response(&resp);
+                });
+            }
+            RpcDispatchResult::Deferred
+        }
+        _ => RpcDispatchResult::Reply(handle_rpc_request_sync(req, ctx).await),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_rpc_request_sync(
+    req: &RpcRequest,
+    ctx: &RpcDispatchCtx<'_>,
+) -> Result<Value, RpcError> {
     match req.method.as_str() {
         "initialize" => {
             let _params: InitializeParams = parse_params(&req.params)?;
@@ -797,12 +1072,6 @@ async fn handle_rpc_request(req: &RpcRequest, ctx: &RpcDispatchCtx<'_>) -> Resul
             to_json(res)
         }
         "turn.start" => {
-            if ctx.is_working.load(Ordering::SeqCst) {
-                return Err(RpcError::new(
-                    error_codes::TURN_BUSY,
-                    "a turn is already running; use `turn.steer`, `turn.follow_up`, or `turn.abort`",
-                ));
-            }
             let p: TurnStartParams = parse_params(&req.params)?;
             let mut blocks = Vec::with_capacity(p.images.len() + 1);
             if !p.text.trim().is_empty() {
@@ -815,18 +1084,42 @@ async fn handle_rpc_request(req: &RpcRequest, ctx: &RpcDispatchCtx<'_>) -> Resul
                     "turn.start requires non-empty `text` or `images`",
                 ));
             }
+            {
+                let mut state = ctx.turn_state.lock().map_err(|_| {
+                    RpcError::new(error_codes::INTERNAL_ERROR, "turn state lock poisoned")
+                })?;
+                if state.is_working {
+                    return Err(RpcError::new(
+                        error_codes::TURN_BUSY,
+                        "a turn is already running; use `turn.steer`, `turn.follow_up`, or `turn.abort`",
+                    ));
+                }
+                state.is_working = true;
+            }
             let cancel = CancellationToken::new();
             if let Ok(mut g) = ctx.active_cancel.lock() {
                 *g = Some(cancel.clone());
             }
-            let _ = ctx.cmd_tx.send(ActorCmd::RunTurn {
-                turn: QueuedTurn {
-                    blocks,
-                    mode: p.mode,
-                    model_override: p.model_override,
-                },
-                cancel,
-            });
+            if ctx
+                .cmd_tx
+                .send(ActorCmd::RunTurn {
+                    turn: QueuedTurn {
+                        blocks,
+                        mode: p.mode,
+                        model_override: p.model_override,
+                    },
+                    cancel,
+                })
+                .is_err()
+            {
+                if let Ok(mut st) = ctx.turn_state.lock() {
+                    st.is_working = false;
+                }
+                return Err(RpcError::new(
+                    error_codes::INTERNAL_ERROR,
+                    "session actor closed",
+                ));
+            }
             Ok(json!({ "accepted": true }))
         }
         "turn.steer" => {
@@ -843,21 +1136,35 @@ async fn handle_rpc_request(req: &RpcRequest, ctx: &RpcDispatchCtx<'_>) -> Resul
                 mode: p.mode.unwrap_or_default(),
                 model_override: None,
             };
-            if ctx.is_working.load(Ordering::SeqCst) {
-                if let Ok(mut q) = ctx.follow_ups.lock() {
-                    q.push_back(queued);
+            let should_start = {
+                let mut state = ctx.turn_state.lock().map_err(|_| {
+                    RpcError::new(error_codes::INTERNAL_ERROR, "turn state lock poisoned")
+                })?;
+                if state.is_working {
+                    state.follow_ups.push_back(queued);
+                    None
+                } else {
+                    state.is_working = true;
+                    Some(queued)
                 }
-                Ok(json!({ "queued": true }))
-            } else {
+            };
+            if let Some(turn) = should_start {
                 let cancel = CancellationToken::new();
                 if let Ok(mut g) = ctx.active_cancel.lock() {
                     *g = Some(cancel.clone());
                 }
-                let _ = ctx.cmd_tx.send(ActorCmd::RunTurn {
-                    turn: queued,
-                    cancel,
-                });
+                if ctx.cmd_tx.send(ActorCmd::RunTurn { turn, cancel }).is_err() {
+                    if let Ok(mut st) = ctx.turn_state.lock() {
+                        st.is_working = false;
+                    }
+                    return Err(RpcError::new(
+                        error_codes::INTERNAL_ERROR,
+                        "session actor closed",
+                    ));
+                }
                 Ok(json!({ "queued": false, "started": true }))
+            } else {
+                Ok(json!({ "queued": true }))
             }
         }
         "turn.abort" => {
@@ -866,6 +1173,7 @@ async fn handle_rpc_request(req: &RpcRequest, ctx: &RpcDispatchCtx<'_>) -> Resul
             {
                 c.cancel();
             }
+            ctx.transport.cancel_all_pending();
             Ok(json!({ "aborted": true }))
         }
         "session.state" => {
@@ -908,6 +1216,12 @@ async fn handle_rpc_request(req: &RpcRequest, ctx: &RpcDispatchCtx<'_>) -> Resul
             Ok(json!({ "sessions": sessions }))
         }
         "session.new" => {
+            if is_turn_working(ctx.turn_state) {
+                return Err(RpcError::new(
+                    error_codes::TURN_BUSY,
+                    "cannot create a new session while a turn is active",
+                ));
+            }
             let (tx, rx) = oneshot::channel();
             let _ = ctx.cmd_tx.send(ActorCmd::NewSession { reply: tx });
             let id = rx
@@ -918,6 +1232,12 @@ async fn handle_rpc_request(req: &RpcRequest, ctx: &RpcDispatchCtx<'_>) -> Resul
         }
         "session.switch" => {
             let p: SessionSwitchParams = parse_params(&req.params)?;
+            if is_turn_working(ctx.turn_state) {
+                return Err(RpcError::new(
+                    error_codes::TURN_BUSY,
+                    "cannot switch sessions while a turn is active",
+                ));
+            }
             let (tx, rx) = oneshot::channel();
             let _ = ctx.cmd_tx.send(ActorCmd::SwitchSession {
                 id: p.session_id,
@@ -942,6 +1262,12 @@ async fn handle_rpc_request(req: &RpcRequest, ctx: &RpcDispatchCtx<'_>) -> Resul
             to_json(forked)
         }
         "session.compact" => {
+            if is_turn_working(ctx.turn_state) {
+                return Err(RpcError::new(
+                    error_codes::TURN_BUSY,
+                    "cannot compact session history while a turn is active",
+                ));
+            }
             let (tx, rx) = oneshot::channel();
             let _ = ctx.cmd_tx.send(ActorCmd::Compact {
                 cancel: CancellationToken::new(),
@@ -967,6 +1293,12 @@ async fn handle_rpc_request(req: &RpcRequest, ctx: &RpcDispatchCtx<'_>) -> Resul
                 return Err(RpcError::new(
                     error_codes::INVALID_PARAMS,
                     "model.set requires a non-empty `model`",
+                ));
+            }
+            if is_turn_working(ctx.turn_state) {
+                return Err(RpcError::new(
+                    error_codes::TURN_BUSY,
+                    "cannot change model while a turn is active",
                 ));
             }
             let (tx, rx) = oneshot::channel();
@@ -1099,6 +1431,58 @@ fn builtin_rpc_commands() -> Vec<HostCommandSpec> {
             description: "Display session token usage and cost breakdown".to_string(),
         },
     ]
+}
+
+enum BoundedLine {
+    Line(String),
+    TooLong,
+    Eof,
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let n = (&mut *reader)
+        .take(limit)
+        .read_until(b'\n', &mut buf)
+        .await?;
+    if n == 0 {
+        return Ok(BoundedLine::Eof);
+    }
+    let ended_with_newline = buf.last() == Some(&b'\n');
+    if buf.len() > max_bytes && !ended_with_newline {
+        loop {
+            let chunk = reader.fill_buf().await?;
+            if chunk.is_empty() {
+                break;
+            }
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                Pin::new(&mut *reader).consume(pos + 1);
+                break;
+            }
+            let len = chunk.len();
+            Pin::new(&mut *reader).consume(len);
+        }
+        return Ok(BoundedLine::TooLong);
+    }
+    if ended_with_newline {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    }
+    let line = String::from_utf8(buf).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid UTF-8 frame: {e}"),
+        )
+    })?;
+    Ok(BoundedLine::Line(line))
 }
 
 fn parse_params<T: DeserializeOwned>(params: &Value) -> Result<T, RpcError> {

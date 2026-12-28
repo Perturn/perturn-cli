@@ -15,10 +15,12 @@ pub const PROTOCOL_VERSION: &str = "2.0";
 #[serde(rename_all = "kebab-case")]
 pub enum WireProtocol {
     /// OpenAI Chat Completions (`/v1/chat/completions`) — Perturn Router, OpenRouter, Ollama, vLLM, OpenAI.
+    #[serde(alias = "openai-chat")]
     OpenAiChat,
     /// Anthropic Messages API (`/v1/messages`) — explicit prompt caching & extended thinking.
     AnthropicMessages,
     /// OpenAI Responses API (`/v1/responses`) — reasoning item persistence & structured item stream.
+    #[serde(alias = "openai-responses")]
     OpenAiResponses,
     /// Google Gemini native streaming API (`streamGenerateContent`) — `thoughtSignature` preservation.
     GeminiNative,

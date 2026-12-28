@@ -13,10 +13,10 @@ use perturn_protocol::ToolResultContent;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
-use tokio::process::Command;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use crate::sandbox::{SandboxBackend, SandboxMode, build_sandboxed_command_detailed};
 use crate::truncate::{DEFAULT_MAX_OUTPUT_BYTES, bound_output};
 use crate::{Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
 
@@ -106,35 +106,36 @@ impl BackgroundTaskManager {
         Self::default()
     }
 
-    /// Spawns `command` inside `cwd` as a background shell process and returns its task ID.
-    pub fn spawn(&self, command: &str, cwd: &Path) -> Result<String, String> {
+    /// Spawns `command` inside `cwd` as a background shell process under `sandbox_mode` and
+    /// returns its task ID. Fails closed when sandboxing is requested (`sandbox_mode != Off`)
+    /// without an available OS sandbox backend.
+    pub fn spawn(
+        &self,
+        command: &str,
+        cwd: &Path,
+        sandbox_mode: SandboxMode,
+    ) -> Result<String, String> {
         let trimmed = command.trim();
         if trimmed.is_empty() {
             return Err("background command must not be empty".to_string());
         }
 
-        let mut cmd = if cfg!(windows) {
-            let mut c = Command::new("powershell");
-            c.args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                trimmed,
-            ]);
-            c
-        } else {
-            let mut c = Command::new("sh");
-            c.args(["-c", trimmed]);
-            c
-        };
-        cmd.current_dir(cwd)
+        let mut built = build_sandboxed_command_detailed(trimmed, cwd, sandbox_mode);
+        if sandbox_mode != SandboxMode::Off && built.backend == SandboxBackend::FallbackUnwrapped {
+            return Err(format!(
+                "sandbox {sandbox_mode} requested but no OS sandbox backend is available: {}",
+                built.fallback_reason.as_deref().unwrap_or("unavailable")
+            ));
+        }
+        built
+            .command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let mut child = cmd
+        let mut child = built
+            .command
             .spawn()
             .map_err(|e| format!("spawn background command: {e}"))?;
         let stdout = child.stdout.take();
@@ -338,7 +339,7 @@ impl Tool for RunBackgroundTool {
             .ok_or_else(|| ToolError::InvalidInput("missing required string 'command'".into()))?;
         let id = self
             .manager
-            .spawn(command, &ctx.workspace_root)
+            .spawn(command, &ctx.workspace_root, ctx.sandbox_mode)
             .map_err(ToolError::Execution)?;
         Ok(ToolOutput::text(format!(
             "Started background task {id} for command: {command}\nUse `task_output` with task_id=\"{id}\" to read logs or `task_stop` to terminate it."
@@ -513,6 +514,54 @@ mod tests {
             .expect("task_output tool");
         assert!(!tool_res.is_error);
         assert!(format!("{:?}", tool_res.content).contains("perturn_bg_hello"));
+
+        mgr.kill_all();
+    }
+
+    #[tokio::test]
+    async fn run_background_respects_workspace_write_sandbox_and_scrubs_openai_api_key() {
+        let dir = tempdir().expect("tempdir");
+        let mgr = Arc::new(BackgroundTaskManager::new());
+        let ctx = ToolContext::new(dir.path().to_path_buf(), TurnMode::Agent)
+            .with_sandbox_mode(SandboxMode::WorkspaceWrite);
+
+        let check_cmd = if cfg!(windows) {
+            "if ($env:OPENAI_API_KEY) { Write-Output 'LEAKED' } else { Write-Output 'SCRUBBED' }"
+        } else {
+            "if [ -n \"${OPENAI_API_KEY:-}\" ]; then echo LEAKED; else echo SCRUBBED; fi"
+        };
+
+        let run_tool = RunBackgroundTool::new(Arc::clone(&mgr));
+        let backend = crate::sandbox::detect_sandbox_backend(SandboxMode::WorkspaceWrite);
+        let result = run_tool.execute(json!({"command": check_cmd}), &ctx).await;
+
+        if backend == SandboxBackend::FallbackUnwrapped {
+            let err = result.expect_err("expected fail-closed error when unwrapped");
+            assert!(
+                matches!(err, ToolError::Execution(ref msg) if msg.contains("no OS sandbox backend is available")),
+                "unexpected error: {err:?}"
+            );
+            return;
+        }
+
+        let started = result.expect("run_background workspace-write");
+        assert!(!started.is_error);
+
+        let tasks = mgr.list();
+        assert_eq!(tasks.len(), 1);
+        let id = tasks[0].id.clone();
+
+        for _ in 0..100 {
+            if !matches!(mgr.status(&id), Some(BackgroundTaskStatus::Running)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(mgr.status(&id), Some(BackgroundTaskStatus::Exited(0)));
+
+        let out = mgr.output(&id, Some(20)).expect("task output");
+        assert!(out.contains("SCRUBBED"), "got output: {out:?}");
+        assert!(!out.contains("LEAKED"), "got output: {out:?}");
 
         mgr.kill_all();
     }

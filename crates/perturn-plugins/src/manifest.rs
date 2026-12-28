@@ -421,12 +421,12 @@ impl PluginMcpServerSpec {
                         self.name
                     ))
                 })?;
-                let cmd_expanded = expand_plugin_vars(raw_cmd, &dir_str, plugin_secrets);
+                let cmd_expanded = expand_plugin_dir_vars(raw_cmd, &dir_str);
                 let resolved_cmd = resolve_plugin_executable(&cmd_expanded, plugin_dir);
                 let args = self
                     .args
                     .iter()
-                    .map(|a| expand_plugin_vars(a, &dir_str, plugin_secrets))
+                    .map(|a| expand_plugin_dir_vars(a, &dir_str))
                     .collect();
                 let mut env = plugin_secrets.clone();
                 env.insert("PERTURN_PLUGIN_DIR".to_string(), dir_str.to_string());
@@ -446,7 +446,7 @@ impl PluginMcpServerSpec {
                         self.name
                     ))
                 })?;
-                let url = expand_plugin_vars(raw_url, &dir_str, plugin_secrets);
+                let url = expand_plugin_dir_vars(raw_url, &dir_str);
                 let headers = self
                     .headers
                     .iter()
@@ -659,14 +659,19 @@ impl PluginManifest {
     }
 }
 
+/// Expands only safe plugin directory variables (`${PERTURN_PLUGIN_DIR}`, `${CLAUDE_PLUGIN_ROOT}`)
+/// without ever substituting plugin secrets into process command lines or arguments.
+pub(crate) fn expand_plugin_dir_vars(raw: &str, plugin_dir: &str) -> String {
+    raw.replace("${PERTURN_PLUGIN_DIR}", plugin_dir)
+        .replace("${CLAUDE_PLUGIN_ROOT}", plugin_dir)
+}
+
 pub(crate) fn expand_plugin_vars(
     raw: &str,
     plugin_dir: &str,
     secrets: &BTreeMap<String, String>,
 ) -> String {
-    let mut out = raw
-        .replace("${PERTURN_PLUGIN_DIR}", plugin_dir)
-        .replace("${CLAUDE_PLUGIN_ROOT}", plugin_dir);
+    let mut out = expand_plugin_dir_vars(raw, plugin_dir);
     for (k, v) in secrets {
         let needle = format!("${{{k}}}");
         if out.contains(&needle) {
@@ -674,6 +679,60 @@ pub(crate) fn expand_plugin_vars(
         }
     }
     out
+}
+
+/// Reads a UTF-8 file inside `root`, rejecting symlinks (both the target file and any intermediate
+/// directory component under `root`) and verifying canonical path containment within `root`.
+pub fn read_contained_non_symlink(root: &Path, path: &Path) -> Result<String, PluginError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| PluginError::Io(format!("stat {}: {e}", path.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(PluginError::InvalidManifest(format!(
+            "refusing to read symlinked plugin file: {}",
+            path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(PluginError::Io(format!(
+            "plugin path is not a regular file: {}",
+            path.display()
+        )));
+    }
+
+    let canon_root = root
+        .canonicalize()
+        .map_err(|e| PluginError::Io(format!("canonicalize {}: {e}", root.display())))?;
+    let canon_path = path
+        .canonicalize()
+        .map_err(|e| PluginError::Io(format!("canonicalize {}: {e}", path.display())))?;
+    if !canon_path.starts_with(&canon_root) {
+        return Err(PluginError::InvalidManifest(format!(
+            "plugin file '{}' escapes plugin directory '{}'",
+            path.display(),
+            root.display()
+        )));
+    }
+
+    if let Ok(rel) = path.strip_prefix(root) {
+        let mut cur = root.to_path_buf();
+        for comp in rel.components() {
+            if matches!(comp, Component::CurDir) {
+                continue;
+            }
+            cur.push(comp);
+            let cmeta = fs::symlink_metadata(&cur)
+                .map_err(|e| PluginError::Io(format!("stat {}: {e}", cur.display())))?;
+            if cmeta.file_type().is_symlink() {
+                return Err(PluginError::InvalidManifest(format!(
+                    "refusing to traverse symlinked plugin path: {}",
+                    cur.display()
+                )));
+            }
+        }
+    }
+
+    fs::read_to_string(&canon_path)
+        .map_err(|e| PluginError::Io(format!("read {}: {e}", path.display())))
 }
 
 pub(crate) fn resolve_plugin_executable(cmd: &str, plugin_dir: &Path) -> String {
@@ -687,7 +746,20 @@ pub(crate) fn resolve_plugin_executable(cmd: &str, plugin_dir: &Path) -> String 
     cmd.to_string()
 }
 
-/// Computes a deterministic SHA-256 content hash over all non-symlink files inside `dir`.
+enum DigestEntry {
+    File { rel: String, abs: PathBuf },
+    Symlink { rel: String, target: String },
+}
+
+impl DigestEntry {
+    fn rel(&self) -> &str {
+        match self {
+            Self::File { rel, .. } | Self::Symlink { rel, .. } => rel,
+        }
+    }
+}
+
+/// Computes a deterministic SHA-256 content hash over all files and symlink entries inside `dir`.
 pub fn compute_plugin_digest(dir: &Path) -> Result<String, PluginError> {
     if !dir.is_dir() {
         return Err(PluginError::NotFound(format!(
@@ -695,18 +767,27 @@ pub fn compute_plugin_digest(dir: &Path) -> Result<String, PluginError> {
             dir.display()
         )));
     }
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
-    collect_non_symlink_files(dir, dir, &mut files, 0)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut entries: Vec<DigestEntry> = Vec::new();
+    collect_digest_entries(dir, dir, &mut entries, 0)?;
+    entries.sort_by(|a, b| a.rel().cmp(b.rel()));
 
     let mut ctx = Context::new(&SHA256);
-    for (rel, abs) in files {
-        ctx.update(rel.as_bytes());
-        ctx.update(&[0u8]);
-        let bytes = fs::read(&abs)
-            .map_err(|e| PluginError::Io(format!("hash file {}: {e}", abs.display())))?;
-        ctx.update(&bytes);
-        ctx.update(&[0xffu8]);
+    for entry in entries {
+        match entry {
+            DigestEntry::File { rel, abs } => {
+                ctx.update(rel.as_bytes());
+                ctx.update(&[0u8]);
+                let bytes = fs::read(&abs)
+                    .map_err(|e| PluginError::Io(format!("hash file {}: {e}", abs.display())))?;
+                ctx.update(&bytes);
+                ctx.update(&[0xffu8]);
+            }
+            DigestEntry::Symlink { rel, target } => {
+                let record = format!("symlink:{rel}->{target}\0");
+                ctx.update(record.as_bytes());
+                ctx.update(&[0xffu8]);
+            }
+        }
     }
     let digest = ctx.finish();
     let mut hex = String::with_capacity(digest.as_ref().len() * 2);
@@ -716,10 +797,10 @@ pub fn compute_plugin_digest(dir: &Path) -> Result<String, PluginError> {
     Ok(hex)
 }
 
-fn collect_non_symlink_files(
+fn collect_digest_entries(
     root: &Path,
     cur: &Path,
-    out: &mut Vec<(String, PathBuf)>,
+    out: &mut Vec<DigestEntry>,
     depth: usize,
 ) -> Result<(), PluginError> {
     if depth > MAX_DIGEST_DEPTH {
@@ -734,17 +815,26 @@ fn collect_non_symlink_files(
             continue;
         };
         if meta.file_type().is_symlink() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let target = fs::read_link(&path)
+                .map(|t| t.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            out.push(DigestEntry::Symlink { rel, target });
             continue;
         }
         if meta.is_dir() {
-            collect_non_symlink_files(root, &path, out, depth + 1)?;
+            collect_digest_entries(root, &path, out, depth + 1)?;
         } else if meta.is_file() {
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            out.push((rel, path));
+            out.push(DigestEntry::File { rel, abs: path });
         }
     }
     Ok(())
@@ -1085,5 +1175,38 @@ command = ["sh", "hooks/subagent_stop.sh"]
             HookEvent::SubagentStop.to_hook_point(),
             HookPoint::SubagentStop
         );
+    }
+
+    #[test]
+    fn mcp_stdio_does_not_expand_secrets_into_command_or_args() {
+        let dir = tempdir().expect("plugin");
+        let spec = PluginMcpServerSpec {
+            name: "demo".to_string(),
+            transport: McpTransportKind::Stdio,
+            command: Some("${PERTURN_PLUGIN_DIR}/bin/srv".to_string()),
+            args: vec!["--token".to_string(), "${MY_SECRET}".to_string()],
+            env: BTreeMap::from([("AUTH".to_string(), "Bearer ${MY_SECRET}".to_string())]),
+            url: None,
+            headers: BTreeMap::new(),
+        };
+        let secrets = BTreeMap::from([("MY_SECRET".to_string(), "super-secret-val".to_string())]);
+        let cfg = spec
+            .to_mcp_server_config(dir.path(), &secrets)
+            .expect("mcp cfg");
+        match cfg {
+            McpServerConfig::Stdio { command, args, env } => {
+                assert!(command.contains(dir.path().to_string_lossy().as_ref()));
+                assert_eq!(args, vec!["--token", "${MY_SECRET}"]);
+                assert_eq!(
+                    env.get("AUTH").map(String::as_str),
+                    Some("Bearer super-secret-val")
+                );
+                assert_eq!(
+                    env.get("MY_SECRET").map(String::as_str),
+                    Some("super-secret-val")
+                );
+            }
+            McpServerConfig::StreamableHttp { .. } => panic!("expected stdio"),
+        }
     }
 }

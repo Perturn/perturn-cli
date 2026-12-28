@@ -140,7 +140,7 @@ pub struct SetupInfo {
     pub mcp_auth: McpAuthKind,
 }
 
-/// Fail-closed direct provider policy parsed from `GET /me/harness` (`providers.ts`).
+/// Fail-closed direct provider policy parsed from `GET /me/harness`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectProvidersPolicy {
     /// Whether providers other than `perturn` may be used.
@@ -221,8 +221,9 @@ pub fn scrub_secrets(text: &str) -> String {
         }
     }
     let joined = words.join(" ");
-    if joined.len() > 280 {
-        format!("{}...", &joined[..277])
+    if joined.chars().count() > 280 {
+        let prefix: String = joined.chars().take(277).collect();
+        format!("{prefix}...")
     } else {
         joined
     }
@@ -612,7 +613,7 @@ pub async fn fetch_harness_policy(
     parse_harness_policy(&body)
 }
 
-/// Pure parser for `GET /me/harness` JSON body (`providers.ts` `parseHarnessPolicy`).
+/// Pure parser for `GET /me/harness` JSON body.
 pub fn parse_harness_policy(body: &serde_json::Value) -> DirectProvidersPolicy {
     let Some(dp) = body
         .get("directProviders")
@@ -1060,6 +1061,12 @@ mod tests {
         assert!(!scrubbed.contains(&key_tok));
         assert!(!scrubbed.contains(&ref_tok));
         assert!(scrubbed.contains("[redacted]"));
+
+        // Multibyte UTF-8 truncation must never slice mid-codepoint.
+        let unicode_long = "é".repeat(300);
+        let truncated = scrub_secrets(&unicode_long);
+        assert!(truncated.ends_with("..."));
+        assert_eq!(truncated.chars().count(), 280);
     }
 
     #[test]

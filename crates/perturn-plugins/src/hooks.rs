@@ -21,7 +21,20 @@ use tokio::process::Command;
 use tracing::warn;
 
 use crate::PluginError;
-use crate::manifest::{HookEvent, HookSpec, expand_plugin_vars, resolve_plugin_executable};
+use crate::manifest::{HookEvent, HookSpec, expand_plugin_dir_vars, resolve_plugin_executable};
+
+const MIN_HOOK_TIMEOUT_MS: u64 = 100;
+const MAX_HOOK_TIMEOUT_MS: u64 = 60_000;
+const MAX_HOOK_OUTPUT_BYTES: u64 = 256 * 1024;
+
+const HOOK_DECISION_KEYS: &[&str] = &[
+    "action",
+    "block",
+    "reason",
+    "modified_input",
+    "system_note",
+    "custom_instructions",
+];
 
 /// Safe baseline OS environment variables forwarded to scrubbed plugin subprocesses.
 /// Ambient secrets (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `AWS_*`, `GITHUB_TOKEN`, etc.)
@@ -216,7 +229,10 @@ impl PluginCommandHook {
             event: spec.event,
             matcher,
             command: spec.command.clone(),
-            timeout: Duration::from_millis(spec.timeout_ms.max(100)),
+            timeout: Duration::from_millis(
+                spec.timeout_ms
+                    .clamp(MIN_HOOK_TIMEOUT_MS, MAX_HOOK_TIMEOUT_MS),
+            ),
             secrets,
         })
     }
@@ -238,7 +254,7 @@ impl PluginCommandHook {
         let expanded: Vec<String> = self
             .command
             .iter()
-            .map(|tok| expand_plugin_vars(tok, &dir_str, &self.secrets))
+            .map(|tok| expand_plugin_dir_vars(tok, &dir_str))
             .collect();
 
         let program = resolve_plugin_executable(&expanded[0], &self.plugin_dir);
@@ -316,25 +332,31 @@ async fn drive_hook_io(
     stderr: Option<tokio::process::ChildStderr>,
     stdin_bytes: Vec<u8>,
 ) -> (Vec<u8>, Vec<u8>, std::io::Result<std::process::ExitStatus>) {
-    if let Some(mut s) = stdin {
-        let _ = s.write_all(&stdin_bytes).await;
-        let _ = s.shutdown().await;
-    }
+    let in_fut = async move {
+        if let Some(mut s) = stdin {
+            let _ = s.write_all(&stdin_bytes).await;
+            let _ = s.shutdown().await;
+        }
+    };
     let out_fut = async move {
         let mut buf = Vec::new();
-        if let Some(mut r) = stdout {
-            let _ = r.read_to_end(&mut buf).await;
+        if let Some(r) = stdout {
+            let mut limited = r.take(MAX_HOOK_OUTPUT_BYTES);
+            let _ = limited.read_to_end(&mut buf).await;
         }
         buf
     };
     let err_fut = async move {
         let mut buf = Vec::new();
-        if let Some(mut r) = stderr {
-            let _ = r.read_to_end(&mut buf).await;
+        if let Some(r) = stderr {
+            let mut limited = r.take(MAX_HOOK_OUTPUT_BYTES);
+            let _ = limited.read_to_end(&mut buf).await;
         }
         buf
     };
-    tokio::join!(out_fut, err_fut, child.wait())
+    let ((), out_bytes, err_bytes, status_res) =
+        tokio::join!(in_fut, out_fut, err_fut, child.wait());
+    (out_bytes, err_bytes, status_res)
 }
 
 fn interpret_hook_output(
@@ -346,13 +368,16 @@ fn interpret_hook_output(
     let stdout_str = String::from_utf8_lossy(out_bytes);
     let stderr_str = String::from_utf8_lossy(err_bytes);
 
-    if let Some(decision) = parse_hook_decision_stdout(&stdout_str) {
-        return decision;
-    }
-
     match status_res {
-        Ok(status) if status.success() => HookDecision::continue_default(),
+        Ok(status) if status.success() => {
+            parse_hook_decision_stdout(&stdout_str).unwrap_or_else(HookDecision::continue_default)
+        }
         Ok(status) => {
+            if let Some(decision) = parse_hook_decision_stdout(&stdout_str)
+                && decision.is_block()
+            {
+                return decision;
+            }
             let detail = stderr_str.trim();
             let msg = if detail.is_empty() {
                 format!("plugin '{plugin_id}' hook exited with status {status}")
@@ -376,19 +401,28 @@ fn resolve_plugin_arg_path(arg: &str, plugin_dir: &Path) -> String {
     arg.to_string()
 }
 
+fn try_parse_hook_decision_json(raw: &str) -> Option<HookDecision> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let obj = val.as_object()?;
+    if !HOOK_DECISION_KEYS.iter().any(|k| obj.contains_key(*k)) {
+        return None;
+    }
+    serde_json::from_value::<HookDecision>(val).ok()
+}
+
 fn parse_hook_decision_stdout(stdout: &str) -> Option<HookDecision> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(decision) = serde_json::from_str::<HookDecision>(trimmed) {
+    if let Some(decision) = try_parse_hook_decision_json(trimmed) {
         return Some(decision);
     }
     // Fall back to checking the last JSON object line in case the script logged plain text earlier.
     for line in trimmed.lines().rev() {
         let l = line.trim();
         if l.starts_with('{')
-            && let Ok(decision) = serde_json::from_str::<HookDecision>(l)
+            && let Some(decision) = try_parse_hook_decision_json(l)
         {
             return Some(decision);
         }
@@ -428,12 +462,12 @@ impl AgentHook for PluginCommandHook {
             "workspace": self.workspace.to_string_lossy(),
         });
         let decision = self.execute(&payload).await;
+        let is_block = decision.is_block();
+        let block_reason = is_block.then(|| {
+            decision.block_reason_or(|| format!("blocked by plugin '{}' hook", self.plugin_id))
+        });
         BeforeTurnOutcome {
-            block_reason: decision.is_block().then(|| {
-                decision
-                    .reason
-                    .unwrap_or_else(|| format!("blocked by plugin '{}' hook", self.plugin_id))
-            }),
+            block_reason,
             system_note: decision.system_note,
         }
     }
@@ -459,12 +493,11 @@ impl AgentHook for PluginCommandHook {
         let decision = self.execute(&payload).await;
         let is_block = decision.is_block();
         let is_modify = decision.is_modify();
+        let block_reason = is_block.then(|| {
+            decision.block_reason_or(|| format!("blocked by plugin '{}' hook", self.plugin_id))
+        });
         BeforeToolOutcome {
-            block_reason: is_block.then(|| {
-                decision
-                    .reason
-                    .unwrap_or_else(|| format!("blocked by plugin '{}' hook", self.plugin_id))
-            }),
+            block_reason,
             modified_input: is_modify.then_some(decision.modified_input).flatten(),
         }
     }
@@ -485,9 +518,8 @@ impl AgentHook for PluginCommandHook {
         let decision = self.execute(&payload).await;
         if decision.is_block() {
             output.is_error = true;
-            let msg = decision
-                .reason
-                .unwrap_or_else(|| format!("blocked by plugin '{}' hook", self.plugin_id));
+            let msg =
+                decision.block_reason_or(|| format!("blocked by plugin '{}' hook", self.plugin_id));
             output.content.push(ToolResultContent::Text { text: msg });
         } else if let Some(note) = decision.system_note
             && !note.trim().is_empty()
@@ -906,5 +938,33 @@ mod tests {
         assert_eq!(sub_payload["label"], "reviewer-1");
         assert_eq!(sub_payload["succeeded"], true);
         assert_eq!(sub_payload["summary"], "LGTM");
+    }
+
+    #[test]
+    fn parse_hook_decision_requires_recognized_keys_and_clamps_timeout() {
+        assert!(parse_hook_decision_stdout(r#"{"status":"ok"}"#).is_none());
+        assert!(parse_hook_decision_stdout("{}").is_none());
+        assert!(parse_hook_decision_stdout(r#"{"action":"continue"}"#).is_some());
+        assert!(
+            parse_hook_decision_stdout(r#"{"block":"disallowed"}"#)
+                .is_some_and(|d| d.is_block() && d.block_reason_or(String::new) == "disallowed")
+        );
+
+        let dir = tempdir().expect("dir");
+        let long_spec = HookSpec {
+            event: HookEvent::BeforeTurn,
+            matcher: None,
+            command: vec!["true".to_string()],
+            timeout_ms: 999_999,
+        };
+        let hook = PluginCommandHook::from_spec(
+            "demo",
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            &long_spec,
+            BTreeMap::new(),
+        )
+        .expect("hook");
+        assert_eq!(hook.timeout, Duration::from_millis(MAX_HOOK_TIMEOUT_MS));
     }
 }

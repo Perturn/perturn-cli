@@ -9,10 +9,16 @@ use std::path::Path;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageFormat, RgbaImage};
+use image::{DynamicImage, ImageFormat, ImageReader, Limits, RgbaImage};
 
 /// Maximum pixel length along either dimension before sending to an LLM provider.
 pub const MAX_IMAGE_LONG_EDGE: u32 = 1568;
+/// Maximum accepted image file size on disk before reading into memory (16 MiB).
+pub const MAX_IMAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum raster image width or height accepted by the decoder (guards decompression bombs).
+const MAX_DECODE_DIMENSION: u32 = 8192;
+/// Maximum total memory allocated by the raster image decoder (64 MiB).
+const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
 /// Minimum rasterized longest edge for small SVG icons so vector art remains sharp.
 const MIN_SVG_LONG_EDGE: u32 = 320;
 /// Default rasterized longest edge for SVGs when no larger viewBox is specified.
@@ -51,7 +57,23 @@ pub fn is_supported_image_path(path: &Path) -> bool {
 /// rasterizes SVGs cleanly with `resvg`, resizes longest edge to `<= MAX_IMAGE_LONG_EDGE`, and
 /// encodes it as base64 PNG/JPEG.
 pub fn load_image_or_svg(path: &Path) -> Result<LoadedImage, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if meta.len() > MAX_IMAGE_FILE_BYTES {
+        return Err(format!(
+            "image {} exceeds maximum size ({} bytes > {MAX_IMAGE_FILE_BYTES} bytes)",
+            path.display(),
+            meta.len()
+        ));
+    }
+
     let raw = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let raw_len = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+    if raw_len > MAX_IMAGE_FILE_BYTES {
+        return Err(format!(
+            "image {} exceeds maximum size ({raw_len} bytes > {MAX_IMAGE_FILE_BYTES} bytes)",
+            path.display()
+        ));
+    }
     let label = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -62,8 +84,7 @@ pub fn load_image_or_svg(path: &Path) -> Result<LoadedImage, String> {
     let img = if is_svg {
         rasterize_svg(&raw, path.parent())?
     } else {
-        let decoded =
-            image::load_from_memory(&raw).map_err(|e| format!("decode {}: {e}", path.display()))?;
+        let decoded = decode_raster_bounded(&raw, path)?;
         let (w, h) = (decoded.width(), decoded.height());
         if w > MAX_IMAGE_LONG_EDGE || h > MAX_IMAGE_LONG_EDGE {
             decoded.resize(
@@ -98,6 +119,20 @@ pub fn load_image_or_svg(path: &Path) -> Result<LoadedImage, String> {
         height: out_h,
         data_base64,
     })
+}
+
+fn decode_raster_bounded(raw: &[u8], path: &Path) -> Result<DynamicImage, String> {
+    let mut reader = ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .map_err(|e| format!("inspect {}: {e}", path.display()))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIMENSION);
+    limits.max_image_height = Some(MAX_DECODE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map_err(|e| format!("decode {}: {e}", path.display()))
 }
 
 fn looks_like_svg(raw: &[u8]) -> bool {
@@ -191,5 +226,20 @@ mod tests {
         let decoded = image::load_from_memory(&decoded_bytes).expect("valid png");
         assert_eq!(decoded.width(), loaded.width);
         assert_eq!(decoded.height(), loaded.height);
+    }
+
+    #[test]
+    fn rejects_oversized_image_file_before_reading() {
+        let dir = tempdir().expect("tempdir");
+        let big_path = dir.path().join("huge.png");
+        let file = std::fs::File::create(&big_path).expect("create file");
+        file.set_len(MAX_IMAGE_FILE_BYTES + 1)
+            .expect("set oversized length");
+
+        let err = load_image_or_svg(&big_path).expect_err("oversized image must fail");
+        assert!(
+            err.contains("exceeds maximum size"),
+            "unexpected error: {err}"
+        );
     }
 }

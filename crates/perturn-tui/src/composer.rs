@@ -488,7 +488,10 @@ impl Composer {
         let line = &self.lines[self.row];
         let byte_cursor = char_to_byte_index(line, self.col);
         let prefix = &line[..byte_cursor];
-        let token_start = prefix.rfind(char::is_whitespace).map_or(0, |idx| idx + 1);
+        let token_start = prefix
+            .char_indices()
+            .rfind(|&(_, ch)| ch.is_whitespace())
+            .map_or(0, |(idx, ch)| idx + ch.len_utf8());
         let token = &prefix[token_start..];
         if let Some(query) = token.strip_prefix('@') {
             let q_lower = query.to_ascii_lowercase();
@@ -535,6 +538,13 @@ impl Composer {
                     "/model"
                         | "/mode"
                         | "/theme"
+                        | "/sandbox"
+                        | "/graphics"
+                        | "/effort"
+                        | "/fork"
+                        | "/export"
+                        | "/review"
+                        | "/tasks"
                         | "/mcp"
                         | "/mcp add"
                         | "/mcp auth"
@@ -565,8 +575,9 @@ impl Composer {
                 let line = &mut self.lines[self.row];
                 let byte_cursor = char_to_byte_index(line, self.col);
                 let token_start = line[..byte_cursor]
-                    .rfind(char::is_whitespace)
-                    .map_or(0, |idx| idx + 1);
+                    .char_indices()
+                    .rfind(|&(_, ch)| ch.is_whitespace())
+                    .map_or(0, |(idx, ch)| idx + ch.len_utf8());
                 let replacement = format!("@{path} ");
                 line.replace_range(token_start..byte_cursor, &replacement);
                 let new_byte_cursor = token_start + replacement.len();
@@ -703,5 +714,39 @@ mod tests {
         assert!(matches!(file_popup, CompletionPopup::Files { .. }));
         assert!(c.apply_completion(&file_popup, 0));
         assert_eq!(c.text(), "check @crates/perturn-tui/src/render.rs ");
+    }
+
+    #[test]
+    fn composer_handles_non_ascii_whitespace_without_panic() {
+        let mut c = Composer::new();
+        let files = vec![
+            "crates/perturn-tui/src/app.rs".to_string(),
+            "crates/perturn-tui/src/render.rs".to_string(),
+        ];
+        let models = vec!["auto".to_string(), "openai/gpt-5".to_string()];
+
+        // U+00A0 NBSP and U+3000 CJK ideographic space before `/model` must never panic.
+        c.set_text("\u{00A0}/model");
+        assert!(c.active_completion(&files, &models).is_none());
+        c.set_text("\u{3000}/model");
+        assert!(c.active_completion(&files, &models).is_none());
+
+        // U+00A0 NBSP before `@file` completes cleanly in both active_completion and apply_completion.
+        c.set_text("check\u{00A0}@render");
+        let nbsp_popup = c
+            .active_completion(&files, &models)
+            .expect("file popup after NBSP");
+        assert!(matches!(nbsp_popup, CompletionPopup::Files { .. }));
+        assert!(c.apply_completion(&nbsp_popup, 0));
+        assert_eq!(c.text(), "check\u{00A0}@crates/perturn-tui/src/render.rs ");
+
+        // U+3000 CJK space before `@file` completes cleanly without UTF-8 slicing panic.
+        c.set_text("確認\u{3000}@app");
+        let cjk_popup = c
+            .active_completion(&files, &models)
+            .expect("file popup after CJK space");
+        assert!(matches!(cjk_popup, CompletionPopup::Files { .. }));
+        assert!(c.apply_completion(&cjk_popup, 0));
+        assert_eq!(c.text(), "確認\u{3000}@crates/perturn-tui/src/app.rs ");
     }
 }

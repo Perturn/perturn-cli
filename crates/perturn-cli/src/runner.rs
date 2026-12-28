@@ -24,7 +24,10 @@ use perturn_protocol::{
     AgentEvent, ApprovalDecision, ReasoningEffort, TurnMode, UiRequest, UiResponse, WireProtocol,
 };
 use perturn_session::SqliteSessionStore;
-use perturn_tools::{BackgroundTaskManager, SandboxMode, ToolRegistry, UiPromptHandler};
+use perturn_tools::{
+    BackgroundTaskManager, SandboxBackend, SandboxMode, ToolRegistry, UiPromptHandler,
+    detect_sandbox_backend,
+};
 use perturn_tui::{
     GraphicsPreference, ThemeKind, TuiOptions, TuiUiBridge, detect_graphics_protocol, run_tui,
 };
@@ -333,9 +336,36 @@ pub async fn run_models_command(
     Ok(())
 }
 
+fn check_auto_approve_sandbox(
+    auto_approve: bool,
+    mode: SandboxMode,
+    backend: SandboxBackend,
+) -> Result<Option<String>> {
+    if !auto_approve || mode == SandboxMode::Off {
+        return Ok(None);
+    }
+    match backend {
+        SandboxBackend::FallbackUnwrapped => bail!(
+            "refusing to run `--yes` with `--sandbox {mode}`: no native OS sandbox backend is available on this host (install `bwrap` on Linux or pass `--sandbox off` explicitly)"
+        ),
+        SandboxBackend::WindowsRestrictedEnv => Ok(Some(format!(
+            "[warning] `--yes` with `--sandbox {mode}` on Windows uses `windows-restricted-env` (scrubbed env + Restricted PowerShell policy only; kernel filesystem/network isolation requires AppContainer or WSL)."
+        ))),
+        SandboxBackend::Bubblewrap | SandboxBackend::Seatbelt | SandboxBackend::None => Ok(None),
+    }
+}
+
 /// Runs the agent in print (`-p`), JSON (`--mode json`), or interactive streaming REPL mode.
 #[allow(clippy::too_many_lines)]
 pub async fn run_agent(params: LaunchParams) -> Result<()> {
+    if let Some(warning) = check_auto_approve_sandbox(
+        params.auto_approve,
+        params.sandbox_mode,
+        detect_sandbox_backend(params.sandbox_mode),
+    )? {
+        eprintln!("{warning}");
+    }
+
     // Optional git worktree isolation (`--worktree`): run edits in an isolated branch checkout.
     let worktree_handle = if params.worktree {
         match create_isolated_worktree(&params.cwd, "session") {
@@ -1059,5 +1089,47 @@ mod tests {
         assert_eq!(summary["resolved_model"], "anthropic/claude-sonnet-4");
         assert_eq!(summary["cost_usd"], 0.0042);
         assert_eq!(summary["turns"], 1);
+    }
+
+    #[test]
+    fn auto_approve_sandbox_guard_fails_closed_on_fallback_and_warns_on_windows() {
+        assert!(
+            check_auto_approve_sandbox(
+                true,
+                SandboxMode::WorkspaceWrite,
+                SandboxBackend::FallbackUnwrapped
+            )
+            .is_err()
+        );
+        let win_warn = check_auto_approve_sandbox(
+            true,
+            SandboxMode::WorkspaceWrite,
+            SandboxBackend::WindowsRestrictedEnv,
+        )
+        .expect("windows restricted env warns instead of failing");
+        assert!(win_warn.as_deref().is_some_and(|w| w.contains("[warning]")));
+        assert!(
+            check_auto_approve_sandbox(
+                true,
+                SandboxMode::WorkspaceWrite,
+                SandboxBackend::Bubblewrap
+            )
+            .expect("bwrap ok")
+            .is_none()
+        );
+        assert!(
+            check_auto_approve_sandbox(
+                false,
+                SandboxMode::WorkspaceWrite,
+                SandboxBackend::FallbackUnwrapped
+            )
+            .expect("non-yes ok")
+            .is_none()
+        );
+        assert!(
+            check_auto_approve_sandbox(true, SandboxMode::Off, SandboxBackend::FallbackUnwrapped)
+                .expect("sandbox off ok")
+                .is_none()
+        );
     }
 }

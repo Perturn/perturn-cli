@@ -2,8 +2,8 @@
 //! secret-scrubbed restricted PowerShell on Windows) with comprehensive secret environment
 //! scrubbing.
 
-use std::fmt;
-use std::path::Path;
+use std::fmt::{self, Write as _};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -19,17 +19,37 @@ pub const SCRUBBED_SECRET_ENV_VARS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "OPENROUTER_API_KEY",
     "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
     "GITHUB_TOKEN",
     "GH_TOKEN",
+    "GITLAB_TOKEN",
+    "GL_TOKEN",
+    "HF_TOKEN",
+    "VAULT_TOKEN",
+    "PYPI_TOKEN",
+    "VERCEL_TOKEN",
+    "CLOUDFLARE_API_TOKEN",
+    "FLY_API_TOKEN",
+    "AZURE_CLIENT_SECRET",
+    "JWT_SECRET",
     "PERTURN_API_KEY",
     "PERTURN_TOKEN",
     "STRIPE_SECRET_KEY",
+    "STRIPE_WEBHOOK_SECRET",
     "SLACK_TOKEN",
     "DATABASE_URL",
+    "REDIS_URL",
+    "MONGODB_URI",
     "NPM_TOKEN",
     "CARGO_REGISTRY_TOKEN",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "KUBECONFIG",
+    "DOCKER_AUTH_CONFIG",
+    "SSH_AUTH_SOCK",
+    "SENTRY_DSN",
 ];
 
 /// Suffixes matched (case-insensitively) against the current process environment to scrub
@@ -41,7 +61,21 @@ const SENSITIVE_ENV_SUFFIXES: &[&str] = &[
     "_AUTH_TOKEN",
     "_PRIVATE_KEY",
     "_PASSWORD",
+    "_PASSWD",
+    "_TOKEN",
+    "_API_TOKEN",
+    "_BEARER_TOKEN",
+    "_SECRET",
+    "_ACCESS_KEY",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+    "_DSN",
+    "_CONNECTION_STRING",
 ];
+
+/// Home-relative credential directories masked inside OS sandboxes unless they are equal to or an
+/// ancestor of the active workspace directory.
+const SENSITIVE_HOME_DIRS: &[&str] = &[".perturn", ".ssh", ".aws", ".kube", ".gnupg", ".docker"];
 
 /// Isolation tier applied to spawned shell commands.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -156,7 +190,8 @@ pub struct SandboxCommand {
 }
 
 /// Returns `true` if `name` matches an explicit scrubbed secret variable or a sensitive suffix
-/// (`_API_KEY`, `_SECRET_KEY`, `_ACCESS_TOKEN`, `_AUTH_TOKEN`, `_PRIVATE_KEY`, `_PASSWORD`).
+/// (such as `_API_KEY`, `_SECRET_KEY`, `_TOKEN`, `_PASSWORD`, `_SECRET`, `_CREDENTIAL`, `_DSN`,
+/// or `_CONNECTION_STRING`).
 pub fn is_sensitive_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     SCRUBBED_SECRET_ENV_VARS.contains(&upper.as_str())
@@ -252,8 +287,25 @@ pub fn build_sandboxed_command_detailed(
     built
 }
 
-/// Constructs the `bwrap` argument list for Linux filesystem and network isolation.
+/// Constructs the `bwrap` argument list for Linux filesystem, PID/session, and network isolation,
+/// masking sensitive `$HOME` credential directories when `HOME` is set in the environment.
 pub fn bwrap_args(cwd: &Path, command: &str, mode: SandboxMode) -> Vec<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    bwrap_args_with_home(cwd, command, mode, home.as_deref())
+}
+
+/// Testable helper constructing the `bwrap` argument list using an explicit `home_dir`.
+///
+/// Isolates PID namespace (`--unshare-pid`), terminates descendants when the parent exits
+/// (`--die-with-parent`), creates a new session (`--new-session`, preventing `TIOCSTI`), and
+/// overlays empty tmpfs mounts over existing sensitive credential directories under `home_dir`
+/// unless they are equal to or an ancestor of `cwd`.
+pub fn bwrap_args_with_home(
+    cwd: &Path,
+    command: &str,
+    mode: SandboxMode,
+    home_dir: Option<&Path>,
+) -> Vec<String> {
     let cwd_str = cwd.to_string_lossy().into_owned();
     let mut args = vec!["--ro-bind".to_string(), "/".to_string(), "/".to_string()];
     if matches!(
@@ -263,6 +315,9 @@ pub fn bwrap_args(cwd: &Path, command: &str, mode: SandboxMode) -> Vec<String> {
         args.extend(["--bind".to_string(), cwd_str.clone(), cwd_str.clone()]);
     }
     args.extend([
+        "--unshare-pid".to_string(),
+        "--die-with-parent".to_string(),
+        "--new-session".to_string(),
         "--dev".to_string(),
         "/dev".to_string(),
         "--proc".to_string(),
@@ -270,6 +325,17 @@ pub fn bwrap_args(cwd: &Path, command: &str, mode: SandboxMode) -> Vec<String> {
         "--tmpfs".to_string(),
         "/tmp".to_string(),
     ]);
+    if let Some(home) = home_dir {
+        for rel in SENSITIVE_HOME_DIRS {
+            let candidate = home.join(rel);
+            if candidate.is_dir() && !is_same_or_ancestor(&candidate, cwd) {
+                args.extend([
+                    "--tmpfs".to_string(),
+                    candidate.to_string_lossy().into_owned(),
+                ]);
+            }
+        }
+    }
     if matches!(mode, SandboxMode::ReadOnly | SandboxMode::WorkspaceOffline) {
         args.push("--unshare-net".to_string());
     }
@@ -284,10 +350,22 @@ pub fn bwrap_args(cwd: &Path, command: &str, mode: SandboxMode) -> Vec<String> {
     args
 }
 
-/// Generates a macOS Seatbelt (`sandbox-exec -p`) profile permitting reads, restricting writes
-/// according to `mode`, and denying network for [`SandboxMode::ReadOnly`] and
+/// Generates a macOS Seatbelt (`sandbox-exec -p`) profile permitting minimal Mach lookups and
+/// reads, denying reads of sensitive `$HOME` credential directories, restricting writes according
+/// to `mode`, and denying network for [`SandboxMode::ReadOnly`] and
 /// [`SandboxMode::WorkspaceOffline`].
 pub fn seatbelt_profile(cwd: &Path, mode: SandboxMode) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    seatbelt_profile_with_home(cwd, mode, home.as_deref())
+}
+
+/// Testable helper generating a macOS Seatbelt (`sandbox-exec -p`) profile using an explicit
+/// `home_dir`.
+pub fn seatbelt_profile_with_home(
+    cwd: &Path,
+    mode: SandboxMode,
+    home_dir: Option<&Path>,
+) -> String {
     let write_rule = match mode {
         SandboxMode::ReadOnly => {
             "(allow file-write* (subpath \"/tmp\") (subpath \"/private/tmp\") (literal \"/dev/null\"))"
@@ -304,16 +382,43 @@ pub fn seatbelt_profile(cwd: &Path, mode: SandboxMode) -> String {
         SandboxMode::ReadOnly | SandboxMode::WorkspaceOffline => "(deny network*)",
         SandboxMode::WorkspaceWrite | SandboxMode::Off => "(allow network*)",
     };
+    let mut deny_home_rules = String::new();
+    if let Some(home) = home_dir {
+        for rel in SENSITIVE_HOME_DIRS {
+            let subpath = join_posix_subpath(home, rel);
+            if !is_same_or_ancestor(Path::new(&subpath), cwd) {
+                let escaped = escape_seatbelt_string(&subpath);
+                let _ = writeln!(deny_home_rules, "(deny file-read* (subpath \"{escaped}\"))");
+            }
+        }
+    }
     format!(
         "(version 1)\n\
          (deny default)\n\
          (allow process*)\n\
          (allow sysctl-read)\n\
-         (allow mach*)\n\
+         (allow mach-lookup (global-name \"com.apple.system.logger\") (global-name \"com.apple.system.notification_center\") (global-name \"com.apple.SystemConfiguration.configd\"))\n\
          (allow file-read*)\n\
+         {deny_home_rules}\
          {write_rule}\n\
          {network_rule}\n"
     )
+}
+
+fn is_same_or_ancestor(dir: &Path, cwd: &Path) -> bool {
+    if cwd.starts_with(dir) {
+        return true;
+    }
+    if let (Ok(canon_dir), Ok(canon_cwd)) = (dir.canonicalize(), cwd.canonicalize()) {
+        return canon_cwd.starts_with(&canon_dir);
+    }
+    false
+}
+
+fn join_posix_subpath(base: &Path, child: &str) -> String {
+    let base_str = base.to_string_lossy();
+    let trimmed = base_str.trim_end_matches(['/', '\\']);
+    format!("{trimmed}/{child}")
 }
 
 fn escape_seatbelt_string(raw: &str) -> String {
@@ -576,6 +681,36 @@ mod tests {
             "SERVICE_AUTH_TOKEN",
             "SSH_PRIVATE_KEY",
             "POSTGRES_PASSWORD",
+            "DB_PASSWD",
+            "MY_SERVICE_TOKEN",
+            "CLOUD_API_TOKEN",
+            "INTERNAL_BEARER_TOKEN",
+            "WEBHOOK_SECRET",
+            "STORAGE_ACCESS_KEY",
+            "SERVICE_CREDENTIAL",
+            "GCP_CREDENTIALS",
+            "APP_DSN",
+            "SQL_CONNECTION_STRING",
+            "AWS_ACCESS_KEY_ID",
+            "HF_TOKEN",
+            "GITLAB_TOKEN",
+            "GL_TOKEN",
+            "VAULT_TOKEN",
+            "PYPI_TOKEN",
+            "VERCEL_TOKEN",
+            "CLOUDFLARE_API_TOKEN",
+            "FLY_API_TOKEN",
+            "AZURE_CLIENT_SECRET",
+            "JWT_SECRET",
+            "STRIPE_WEBHOOK_SECRET",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "KUBECONFIG",
+            "DOCKER_AUTH_CONFIG",
+            "REDIS_URL",
+            "MONGODB_URI",
+            "SSH_AUTH_SOCK",
+            "SENTRY_DSN",
+            "GOOGLE_API_KEY",
         ] {
             assert!(
                 is_sensitive_env_name(sample),
@@ -650,9 +785,12 @@ mod tests {
     fn bwrap_args_enforce_read_only_workspace_write_and_offline_modes() {
         let cwd = Path::new("/workspace/demo");
 
-        let ro = bwrap_args(cwd, "ls -la", SandboxMode::ReadOnly);
+        let ro = bwrap_args_with_home(cwd, "ls -la", SandboxMode::ReadOnly, None);
         assert!(ro.contains(&"--ro-bind".to_string()));
         assert!(!ro.contains(&"--bind".to_string()));
+        assert!(ro.contains(&"--unshare-pid".to_string()));
+        assert!(ro.contains(&"--die-with-parent".to_string()));
+        assert!(ro.contains(&"--new-session".to_string()));
         assert!(ro.contains(&"--dev".to_string()));
         assert!(ro.contains(&"--proc".to_string()));
         assert!(ro.contains(&"--tmpfs".to_string()));
@@ -660,37 +798,122 @@ mod tests {
         assert!(ro.contains(&"--chdir".to_string()));
         assert_eq!(ro.last().map(String::as_str), Some("ls -la"));
 
-        let ws = bwrap_args(cwd, "cargo test", SandboxMode::WorkspaceWrite);
+        let ws = bwrap_args_with_home(cwd, "cargo test", SandboxMode::WorkspaceWrite, None);
         assert!(ws.contains(&"--ro-bind".to_string()));
         assert!(ws.contains(&"--bind".to_string()));
+        assert!(ws.contains(&"--unshare-pid".to_string()));
+        assert!(ws.contains(&"--die-with-parent".to_string()));
+        assert!(ws.contains(&"--new-session".to_string()));
         assert!(!ws.contains(&"--unshare-net".to_string()));
 
-        let offline = bwrap_args(cwd, "cargo test", SandboxMode::WorkspaceOffline);
+        let offline = bwrap_args_with_home(cwd, "cargo test", SandboxMode::WorkspaceOffline, None);
         assert!(offline.contains(&"--ro-bind".to_string()));
         assert!(offline.contains(&"--bind".to_string()));
+        assert!(offline.contains(&"--unshare-pid".to_string()));
+        assert!(offline.contains(&"--die-with-parent".to_string()));
+        assert!(offline.contains(&"--new-session".to_string()));
         assert!(offline.contains(&"--unshare-net".to_string()));
         assert_eq!(offline.last().map(String::as_str), Some("cargo test"));
     }
 
     #[test]
+    fn bwrap_args_masks_existing_sensitive_home_dirs_except_cwd_ancestors() {
+        let home = tempdir().expect("fake home");
+        let ssh = home.path().join(".ssh");
+        let aws = home.path().join(".aws");
+        let perturn = home.path().join(".perturn");
+        let kube = home.path().join(".kube");
+        let gnupg = home.path().join(".gnupg");
+        let docker = home.path().join(".docker");
+        for dir in [&ssh, &aws, &perturn, &kube, &gnupg] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        // Leave `.docker` absent to verify non-existent directories are not mounted.
+
+        let project = home.path().join("project");
+        std::fs::create_dir_all(&project).expect("mkdir project");
+
+        let args = bwrap_args_with_home(
+            &project,
+            "env",
+            SandboxMode::WorkspaceWrite,
+            Some(home.path()),
+        );
+        for masked in [&ssh, &aws, &perturn, &kube, &gnupg] {
+            let masked_str = masked.to_string_lossy().into_owned();
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "--tmpfs" && pair[1] == masked_str),
+                "expected --tmpfs {masked_str} in {args:?}"
+            );
+        }
+        let docker_str = docker.to_string_lossy().into_owned();
+        assert!(
+            !args.contains(&docker_str),
+            "non-existent .docker should not be mounted: {args:?}"
+        );
+
+        // When cwd is inside `.ssh`, `.ssh` must NOT be masked with tmpfs, while `.aws` still is.
+        let inside_ssh = ssh.join("sub");
+        std::fs::create_dir_all(&inside_ssh).expect("mkdir inside ssh");
+        let args_in_ssh = bwrap_args_with_home(
+            &inside_ssh,
+            "ls",
+            SandboxMode::WorkspaceWrite,
+            Some(home.path()),
+        );
+        let ssh_str = ssh.to_string_lossy().into_owned();
+        let aws_str = aws.to_string_lossy().into_owned();
+        assert!(
+            !args_in_ssh
+                .windows(2)
+                .any(|pair| pair[0] == "--tmpfs" && pair[1] == ssh_str),
+            "ancestor .ssh must not be masked: {args_in_ssh:?}"
+        );
+        assert!(
+            args_in_ssh
+                .windows(2)
+                .any(|pair| pair[0] == "--tmpfs" && pair[1] == aws_str),
+            "non-ancestor .aws must still be masked: {args_in_ssh:?}"
+        );
+    }
+
+    #[test]
     fn seatbelt_profile_enforces_all_three_active_modes() {
         let cwd = Path::new("/Users/dev/project");
+        let home = Path::new("/Users/dev");
 
-        let ro = seatbelt_profile(cwd, SandboxMode::ReadOnly);
+        let ro = seatbelt_profile_with_home(cwd, SandboxMode::ReadOnly, Some(home));
+        assert!(!ro.contains("(allow mach*)"));
+        assert!(ro.contains("(allow mach-lookup (global-name \"com.apple.system.logger\") (global-name \"com.apple.system.notification_center\") (global-name \"com.apple.SystemConfiguration.configd\"))"));
+        assert!(!ro.contains("securityd"));
         assert!(!ro.contains("(subpath \"/Users/dev/project\")"));
         assert!(ro.contains("(subpath \"/tmp\")"));
         assert!(ro.contains("(subpath \"/private/tmp\")"));
         assert!(ro.contains("(literal \"/dev/null\")"));
         assert!(ro.contains("(deny network*)"));
+        for rel in SENSITIVE_HOME_DIRS {
+            assert!(
+                ro.contains(&format!("(deny file-read* (subpath \"/Users/dev/{rel}\"))")),
+                "expected deny rule for {rel} in:\n{ro}"
+            );
+        }
 
-        let ws = seatbelt_profile(cwd, SandboxMode::WorkspaceWrite);
+        let ws = seatbelt_profile_with_home(cwd, SandboxMode::WorkspaceWrite, Some(home));
+        assert!(!ws.contains("(allow mach*)"));
         assert!(ws.contains("(subpath \"/Users/dev/project\")"));
         assert!(ws.contains("(subpath \"/tmp\")"));
         assert!(ws.contains("(allow network*)"));
 
-        let offline = seatbelt_profile(cwd, SandboxMode::WorkspaceOffline);
+        let offline = seatbelt_profile_with_home(cwd, SandboxMode::WorkspaceOffline, Some(home));
         assert!(offline.contains("(subpath \"/Users/dev/project\")"));
         assert!(offline.contains("(deny network*)"));
+
+        // When cwd is inside `$HOME/.ssh`, do not deny reads of `$HOME/.ssh`.
+        let ssh_cwd = Path::new("/Users/dev/.ssh/work");
+        let in_ssh = seatbelt_profile_with_home(ssh_cwd, SandboxMode::WorkspaceWrite, Some(home));
+        assert!(!in_ssh.contains("(deny file-read* (subpath \"/Users/dev/.ssh\"))"));
+        assert!(in_ssh.contains("(deny file-read* (subpath \"/Users/dev/.aws\"))"));
     }
 
     #[test]

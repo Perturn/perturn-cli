@@ -124,34 +124,63 @@ impl WorkspaceTrustStore {
 /// Returns `None` when none of those files exist.
 pub fn compute_workspace_config_digest(workspace: &Path) -> Option<String> {
     let dot_perturn = workspace.join(".perturn");
-    if !dot_perturn.is_dir() {
+    let dot_meta = fs::symlink_metadata(&dot_perturn).ok()?;
+    let dot_is_symlink = dot_meta.file_type().is_symlink();
+    if !dot_is_symlink && !dot_meta.file_type().is_dir() {
         return None;
     }
 
     let mut files: Vec<PathBuf> = Vec::new();
-    for name in ["mcp.json", "hooks.toml"] {
-        let p = dot_perturn.join(name);
-        if p.is_file() {
-            files.push(p);
+    if dot_perturn.is_dir() {
+        for name in ["mcp.json", "hooks.toml"] {
+            let p = dot_perturn.join(name);
+            if let Ok(meta) = fs::symlink_metadata(&p)
+                && (meta.file_type().is_symlink() || meta.file_type().is_file())
+            {
+                files.push(p);
+            }
+        }
+        let plugins_dir = dot_perturn.join("plugins");
+        if let Ok(meta) = fs::symlink_metadata(&plugins_dir) {
+            if meta.file_type().is_symlink() {
+                files.push(plugins_dir);
+            } else if meta.file_type().is_dir() {
+                collect_files_sorted(&plugins_dir, &mut files, 0);
+            }
         }
     }
-    let plugins_dir = dot_perturn.join("plugins");
-    if plugins_dir.is_dir() {
-        collect_files_sorted(&plugins_dir, &mut files, 0);
-    }
 
-    if files.is_empty() {
+    if !dot_is_symlink && files.is_empty() {
         return None;
     }
     files.sort();
 
     let mut ctx = Context::new(&SHA256);
+    if dot_is_symlink {
+        let target = fs::read_link(&dot_perturn).map_or_else(
+            |_| "<unreadable>".to_string(),
+            |t| t.to_string_lossy().replace('\\', "/"),
+        );
+        ctx.update(format!("symlink:.perturn->{target}\0").as_bytes());
+        ctx.update(&[0xffu8]);
+    }
     for file in files {
         let rel = file
             .strip_prefix(&dot_perturn)
             .unwrap_or(&file)
             .to_string_lossy()
             .replace('\\', "/");
+        if let Ok(meta) = fs::symlink_metadata(&file)
+            && meta.file_type().is_symlink()
+        {
+            let target = fs::read_link(&file).map_or_else(
+                |_| "<unreadable>".to_string(),
+                |t| t.to_string_lossy().replace('\\', "/"),
+            );
+            ctx.update(format!("symlink:{rel}->{target}\0").as_bytes());
+            ctx.update(&[0xffu8]);
+            continue;
+        }
         ctx.update(rel.as_bytes());
         ctx.update(&[0u8]);
         if let Ok(bytes) = fs::read(&file) {
@@ -177,12 +206,14 @@ fn collect_files_sorted(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
     let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
     entries.sort();
     for path in entries {
-        if path.is_symlink() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
-        }
-        if path.is_dir() {
+        };
+        if meta.file_type().is_symlink() {
+            out.push(path);
+        } else if meta.file_type().is_dir() {
             collect_files_sorted(&path, out, depth + 1);
-        } else if path.is_file() {
+        } else if meta.file_type().is_file() {
             out.push(path);
         }
     }
@@ -241,6 +272,70 @@ mod tests {
         assert!(matches!(
             reloaded.check(repo.path()),
             WorkspaceTrustStatus::Changed { pinned_digest, .. } if pinned_digest == digest
+        ));
+    }
+
+    #[cfg(unix)]
+    fn create_test_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[cfg(windows)]
+    fn create_test_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+
+    #[test]
+    fn symlink_addition_and_retargeting_invalidate_workspace_trust_digest() {
+        let home = tempdir().expect("home");
+        let repo = tempdir().expect("repo");
+        let plugins_dir = repo.path().join(".perturn").join("plugins");
+        fs::create_dir_all(&plugins_dir).expect("mkdir plugins");
+        fs::write(
+            repo.path().join(".perturn").join("mcp.json"),
+            r#"{"servers":{}}"#,
+        )
+        .expect("write mcp.json");
+
+        let target_a = repo.path().join("target_a.json");
+        let target_b = repo.path().join("target_b.json");
+        fs::write(&target_a, b"a").expect("write target_a");
+        fs::write(&target_b, b"b").expect("write target_b");
+
+        let mut store = WorkspaceTrustStore::load(home.path());
+        let initial_digest = store
+            .trust_workspace(home.path(), repo.path())
+            .expect("trust initial");
+        assert_eq!(store.check(repo.path()), WorkspaceTrustStatus::Trusted);
+
+        let link_path = plugins_dir.join("linked-plugin.json");
+        if let Err(err) = create_test_symlink(&target_a, &link_path) {
+            // Unprivileged Windows environments without Developer Mode return ERROR_PRIVILEGE_NOT_HELD (1314).
+            if cfg!(windows) && err.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("failed to create test symlink: {err}");
+        }
+
+        // Adding a symlink inside `.perturn/plugins/` must immediately invalidate trust.
+        assert!(matches!(
+            store.check(repo.path()),
+            WorkspaceTrustStatus::Changed { pinned_digest, current_digest }
+                if pinned_digest == initial_digest && current_digest != initial_digest
+        ));
+
+        let linked_a_digest = store
+            .trust_workspace(home.path(), repo.path())
+            .expect("trust with symlink A");
+        assert_eq!(store.check(repo.path()), WorkspaceTrustStatus::Trusted);
+
+        // Retargeting the symlink must change the digest and invalidate trust again.
+        fs::remove_file(&link_path).expect("remove old symlink");
+        create_test_symlink(&target_b, &link_path).expect("create retargeted symlink");
+        assert!(matches!(
+            store.check(repo.path()),
+            WorkspaceTrustStatus::Changed { pinned_digest, current_digest }
+                if pinned_digest == linked_a_digest && current_digest != linked_a_digest
         ));
     }
 }

@@ -119,7 +119,8 @@ pub enum InboundFrame {
 impl InboundFrame {
     /// Parses one JSONL line as either a request/notification (has `method`) or a response.
     pub fn parse_line(line: &str) -> Result<Self, RpcError> {
-        let val: Value = serde_json::from_str(line)
+        let cleaned = line.trim_start_matches('\u{feff}').trim();
+        let val: Value = serde_json::from_str(cleaned)
             .map_err(|e| RpcError::new(error_codes::PARSE_ERROR, format!("invalid JSON: {e}")))?;
         if val.get("method").is_some() {
             let req: RpcRequest = serde_json::from_value(val).map_err(|e| {
@@ -350,6 +351,8 @@ pub struct HostHookDecision {
     pub modified_input: Option<Value>,
     #[serde(default)]
     pub system_note: Option<String>,
+    #[serde(default)]
+    pub custom_instructions: Option<String>,
 }
 
 fn default_continue() -> String {
@@ -401,6 +404,21 @@ mod tests {
         let resp_line = r#"{"jsonrpc":"2.0","id":7,"result":{"action":"continue"}}"#;
         let parsed_resp = InboundFrame::parse_line(resp_line).expect("parse resp");
         assert!(matches!(parsed_resp, InboundFrame::Response(r) if r.id == json!(7)));
+
+        // Leading UTF-8 BOM + whitespace must be stripped cleanly.
+        let bom_line = format!("\u{feff}  {req_line}  ");
+        let parsed_bom = InboundFrame::parse_line(&bom_line).expect("parse bom req");
+        assert!(matches!(parsed_bom, InboundFrame::Request(r) if r.method == "initialize"));
+
+        let decision: HostHookDecision = serde_json::from_value(json!({
+            "action": "continue",
+            "custom_instructions": "Keep build errors"
+        }))
+        .expect("deserialize HostHookDecision");
+        assert_eq!(
+            decision.custom_instructions.as_deref(),
+            Some("Keep build errors")
+        );
     }
 
     #[test]

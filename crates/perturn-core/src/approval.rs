@@ -54,6 +54,13 @@ impl ApprovalEngine {
         self
     }
 
+    /// Clears all cached per-session tool approvals (called on session reset or switch).
+    pub fn clear_session_approvals(&self) {
+        if let Ok(mut set) = self.session_allowed_tools.lock() {
+            set.clear();
+        }
+    }
+
     /// Returns `true` if a per-tool override explicitly denies execution of `tool_name`.
     pub fn is_explicitly_denied(&self, tool_name: &str) -> bool {
         self.override_resolver.as_ref().and_then(|r| r(tool_name))

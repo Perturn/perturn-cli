@@ -97,14 +97,25 @@ pub fn collect_workspace_diff(workspace: &Path) -> Result<WorkspaceDiffSummary, 
 pub fn parse_git_status_short(output: &str) -> Vec<ChangedFileStat> {
     let mut files = Vec::new();
     for line in output.lines() {
-        if line.len() < 4 {
+        let mut chars = line.chars();
+        let (Some(x), Some(y), Some(sep)) = (chars.next(), chars.next(), chars.next()) else {
+            continue;
+        };
+        if sep != ' ' {
             continue;
         }
-        let status = line[..2].trim().to_string();
-        let path = line[3..].trim().to_string();
-        if !path.is_empty() {
-            files.push(ChangedFileStat { status, path });
+        let path = chars.as_str().trim().to_string();
+        if path.is_empty() {
+            continue;
         }
+        let mut status = String::with_capacity(2);
+        if !x.is_whitespace() {
+            status.push(x);
+        }
+        if !y.is_whitespace() {
+            status.push(y);
+        }
+        files.push(ChangedFileStat { status, path });
     }
     files
 }
@@ -493,5 +504,16 @@ mod tests {
         let rendered = format_workspace_diff(&summary);
         assert!(rendered.contains("3 file(s) changed (+450 / -1)"));
         assert!(rendered.contains("truncated; showing first 400"));
+    }
+
+    #[test]
+    fn parse_git_status_short_handles_multibyte_utf8_safely() {
+        let output = "日本語\n M src/日本語.rs\n?? café/résumé.md\n";
+        let files = parse_git_status_short(output);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].status, "M");
+        assert_eq!(files[0].path, "src/日本語.rs");
+        assert_eq!(files[1].status, "??");
+        assert_eq!(files[1].path, "café/résumé.md");
     }
 }

@@ -57,31 +57,31 @@ struct Cli {
     theme: CliTheme,
 
     /// Turn mode (agent = full, ask = read-only, plan = read-only planning).
-    #[arg(long = "turn-mode", value_enum, default_value_t = CliTurnMode::Agent)]
+    #[arg(long = "turn-mode", value_enum, default_value_t = CliTurnMode::Agent, global = true)]
     turn_mode: CliTurnMode,
 
     /// Reasoning effort / thinking budget (off, low, medium, high, max).
-    #[arg(long, env = "PERTURN_EFFORT")]
+    #[arg(long, env = "PERTURN_EFFORT", global = true)]
     effort: Option<String>,
 
     /// OS shell command sandbox mode (off, read-only, workspace-write, workspace-offline).
-    #[arg(long, env = "PERTURN_SANDBOX")]
+    #[arg(long, env = "PERTURN_SANDBOX", global = true)]
     sandbox: Option<String>,
 
     /// Disable local outbound secret redaction on tool outputs before LLM egress.
-    #[arg(long = "no-redact")]
+    #[arg(long = "no-redact", global = true)]
     no_redact: bool,
 
     /// Auto-approve all tool calls without prompting (use with caution / in sandboxes).
-    #[arg(short = 'y', long = "yes")]
+    #[arg(short = 'y', long = "yes", global = true)]
     yes: bool,
 
     /// Run this session inside an isolated temporary `git worktree` checkout.
-    #[arg(long)]
+    #[arg(long, global = true)]
     worktree: bool,
 
     /// Maximum tool-call steps per turn (useful for headless/CI runs).
-    #[arg(long)]
+    #[arg(long, global = true)]
     max_turns: Option<usize>,
 
     /// Abort headless run if reported USD spend exceeds this cap.
@@ -93,19 +93,19 @@ struct Cli {
     output_schema: Option<PathBuf>,
 
     /// Resume an existing session by UUID from ~/.perturn/sessions.db.
-    #[arg(long)]
+    #[arg(long, global = true)]
     resume: Option<Uuid>,
 
     /// Override the active provider (e.g. perturn, openai, anthropic, gemini, openrouter, ollama).
-    #[arg(long, env = "PERTURN_PROVIDER")]
+    #[arg(long, env = "PERTURN_PROVIDER", global = true)]
     provider: Option<String>,
 
     /// Override the active model identifier.
-    #[arg(long, env = "PERTURN_MODEL")]
+    #[arg(long, env = "PERTURN_MODEL", global = true)]
     model: Option<String>,
 
     /// Working directory for the agent session (defaults to current directory).
-    #[arg(long)]
+    #[arg(long, global = true)]
     cwd: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -479,6 +479,10 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Commands::Acp) => {
+            if cli.prompt.is_some() {
+                bail!("--print/-p cannot be combined with `acp`");
+            }
+            validate_launch_flags(cli.max_turns, cli.max_budget_usd)?;
             let config = Config::load(&paths.config_file(), Some(&project_cfg))?;
             let turn_mode = match cli.turn_mode {
                 CliTurnMode::Agent => TurnMode::Agent,
@@ -510,6 +514,11 @@ async fn main() -> Result<()> {
             .await
         }
         None => {
+            validate_launch_flags(cli.max_turns, cli.max_budget_usd)?;
+            let had_cli_prompt = cli.prompt.is_some();
+            // Support piping stdin into `-p` (e.g. `git diff | perturn -p "review this diff"`).
+            let effective_prompt = merge_piped_stdin(cli.prompt, cli.mode)?;
+            validate_prompt_mode(cli.mode, had_cli_prompt, effective_prompt.as_deref())?;
             let config = Config::load(&paths.config_file(), Some(&project_cfg))?;
             let turn_mode = match cli.turn_mode {
                 CliTurnMode::Agent => TurnMode::Agent,
@@ -518,8 +527,6 @@ async fn main() -> Result<()> {
             };
             let effort_override = resolve_effort_override(cli.effort.as_deref(), &config)?;
             let sandbox_mode = resolve_sandbox_override(cli.sandbox.as_deref(), &config)?;
-            // Support piping stdin into `-p` (e.g. `git diff | perturn -p "review this diff"`).
-            let effective_prompt = merge_piped_stdin(cli.prompt, cli.mode)?;
             run_agent(LaunchParams {
                 paths,
                 cwd,
@@ -543,6 +550,39 @@ async fn main() -> Result<()> {
             .await
         }
     }
+}
+
+fn validate_launch_flags(max_turns: Option<usize>, max_budget_usd: Option<f64>) -> Result<()> {
+    if let Some(turns) = max_turns
+        && turns < 1
+    {
+        bail!("--max-turns must be at least 1");
+    }
+    if let Some(budget) = max_budget_usd
+        && (!budget.is_finite() || budget <= 0.0)
+    {
+        bail!("--max-budget-usd must be a finite positive number");
+    }
+    Ok(())
+}
+
+fn validate_prompt_mode(
+    mode: RunMode,
+    had_cli_prompt: bool,
+    effective_prompt: Option<&str>,
+) -> Result<()> {
+    if had_cli_prompt && matches!(mode, RunMode::Rpc | RunMode::Acp) {
+        bail!("--print/-p cannot be combined with --mode rpc or --mode acp");
+    }
+    if matches!(mode, RunMode::Print | RunMode::Json) && effective_prompt.is_none() {
+        let mode_name = match mode {
+            RunMode::Print => "print",
+            RunMode::Json => "json",
+            _ => unreachable!(),
+        };
+        bail!("--mode {mode_name} requires a prompt via `-p/--print` or piped stdin");
+    }
+    Ok(())
 }
 
 fn resolve_effort_override(
@@ -1319,6 +1359,13 @@ async fn run_update_command(
     );
     if apply_in_place {
         let applied = updater::apply_update(&verified).map_err(|e| anyhow::anyhow!(e))?;
+        if let Some(staging_dir) = verified.parent().filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(".perturn-update-"))
+        }) {
+            let _ = std::fs::remove_dir_all(staging_dir);
+        }
         println!(
             "✓ installed updated binary at {}",
             applied.binary_path.display()
@@ -1515,4 +1562,68 @@ fn run_doctor(
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acp_subcommand_accepts_global_flags() {
+        let parsed = Cli::try_parse_from([
+            "perturn",
+            "acp",
+            "--cwd",
+            "/repo",
+            "--sandbox",
+            "workspace-write",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5",
+            "--turn-mode",
+            "plan",
+            "--effort",
+            "high",
+            "--no-redact",
+            "--yes",
+            "--worktree",
+            "--max-turns",
+            "12",
+        ])
+        .expect("parse acp with global flags");
+
+        assert!(matches!(parsed.command, Some(Commands::Acp)));
+        assert_eq!(parsed.cwd, Some(PathBuf::from("/repo")));
+        assert_eq!(parsed.sandbox.as_deref(), Some("workspace-write"));
+        assert_eq!(parsed.provider.as_deref(), Some("openai"));
+        assert_eq!(parsed.model.as_deref(), Some("gpt-5"));
+        assert_eq!(parsed.turn_mode, CliTurnMode::Plan);
+        assert_eq!(parsed.effort.as_deref(), Some("high"));
+        assert!(parsed.no_redact);
+        assert!(parsed.yes);
+        assert!(parsed.worktree);
+        assert_eq!(parsed.max_turns, Some(12));
+    }
+
+    #[test]
+    fn validates_launch_flags_and_prompt_mode_combinations() {
+        assert!(validate_launch_flags(None, None).is_ok());
+        assert!(validate_launch_flags(Some(1), Some(0.5)).is_ok());
+        assert!(validate_launch_flags(Some(0), None).is_err());
+        assert!(validate_launch_flags(None, Some(0.0)).is_err());
+        assert!(validate_launch_flags(None, Some(-1.0)).is_err());
+        assert!(validate_launch_flags(None, Some(f64::NAN)).is_err());
+        assert!(validate_launch_flags(None, Some(f64::INFINITY)).is_err());
+
+        assert!(validate_prompt_mode(RunMode::Rpc, true, Some("hi")).is_err());
+        assert!(validate_prompt_mode(RunMode::Acp, true, Some("hi")).is_err());
+        assert!(validate_prompt_mode(RunMode::Print, false, None).is_err());
+        assert!(validate_prompt_mode(RunMode::Json, false, None).is_err());
+        assert!(validate_prompt_mode(RunMode::Print, false, Some("from stdin")).is_ok());
+        assert!(validate_prompt_mode(RunMode::Json, true, Some("hi")).is_ok());
+        assert!(validate_prompt_mode(RunMode::Tui, false, None).is_ok());
+        assert!(validate_prompt_mode(RunMode::Rpc, false, None).is_ok());
+        assert!(validate_prompt_mode(RunMode::Acp, false, None).is_ok());
+    }
 }

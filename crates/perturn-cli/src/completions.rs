@@ -441,7 +441,7 @@ Register-ArgumentCompleter -Native -CommandName perturn -ScriptBlock {
     }
 
     $valueChoices = @{
-        '--mode'      = @('tui', 'repl', 'print', 'json', 'rpc')
+        '--mode'      = @('tui', 'repl', 'print', 'json', 'rpc', 'acp')
         '--theme'     = @('dark', 'light')
         '--turn-mode' = @('agent', 'ask', 'plan')
         '--effort'    = @('off', 'low', 'medium', 'high', 'max')
@@ -480,6 +480,7 @@ Register-ArgumentCompleter -Native -CommandName perturn -ScriptBlock {
         'doctor'      = @('--help')
         'models'      = @('-f', '--filter', '--json', '--help')
         'completions' = @('bash', 'zsh', 'fish', 'powershell', '--help')
+        'acp'         = @('--help')
     }
 
     if ($activeSubcmd -and $subcmdOptions.ContainsKey($activeSubcmd)) {
@@ -603,5 +604,9 @@ mod tests {
                 );
             }
         }
+
+        let ps = generate_completion_script(CompletionShell::Powershell);
+        assert!(ps.contains("'--mode'      = @('tui', 'repl', 'print', 'json', 'rpc', 'acp')"));
+        assert!(ps.contains("'acp'         = @('--help')"));
     }
 }

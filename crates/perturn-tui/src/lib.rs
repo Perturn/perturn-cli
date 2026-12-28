@@ -206,7 +206,10 @@ enum WorkerNotice {
         messages: Vec<Message>,
         note: String,
     },
-    StatuslineUpdated(Option<String>),
+    StatuslineUpdated {
+        generation: u64,
+        text: Option<String>,
+    },
     InfoMessage(String),
     Error(String),
 }
@@ -487,7 +490,16 @@ pub async fn run_tui(
 
     // Fetch live provider/team models in the background right away for `/model` autocomplete.
     let _ = cmd_tx.send(WorkerCommand::RefreshModels);
-    spawn_statusline_refresh(statusline_cmd.as_deref(), &app, &workspace, &notice_tx);
+    let mut statusline_gen: u64 = 0;
+    let mut statusline_task: Option<tokio::task::JoinHandle<()>> = None;
+    spawn_statusline_refresh(
+        statusline_cmd.as_deref(),
+        &app,
+        &workspace,
+        &notice_tx,
+        &mut statusline_gen,
+        &mut statusline_task,
+    );
 
     let mut guard = TerminalGuard::enter()?;
     let mut term_events = EventStream::new();
@@ -516,6 +528,8 @@ pub async fn run_tui(
                         &app,
                         &workspace,
                         &notice_tx,
+                        &mut statusline_gen,
+                        &mut statusline_task,
                     );
                 }
                 if settled_cleanly && let Some(next_action) = app.take_next_followup_action() {
@@ -541,7 +555,23 @@ pub async fn run_tui(
                 app.open_ui_prompt(prompt.request, prompt.responder);
             }
             Some(notice) = notice_rx.recv() => {
-                apply_worker_notice(&mut app, notice);
+                let session_changed = apply_worker_notice(&mut app, notice, statusline_gen);
+                if session_changed {
+                    if let Some(prev) = statusline_task.take() {
+                        prev.abort();
+                    }
+                    statusline_gen = statusline_gen.wrapping_add(1);
+                    if !app.is_working {
+                        spawn_statusline_refresh(
+                            statusline_cmd.as_deref(),
+                            &app,
+                            &workspace,
+                            &notice_tx,
+                            &mut statusline_gen,
+                            &mut statusline_task,
+                        );
+                    }
+                }
             }
             maybe_term = term_events.next() => {
                 let Some(Ok(event)) = maybe_term else {
@@ -549,7 +579,15 @@ pub async fn run_tui(
                 };
                 match event {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        let prev_mode = app.turn_mode.clone();
+                        let prev_model = app.model.clone();
+                        let prev_effort = app.reasoning_effort;
+                        let prev_sandbox = app.sandbox_mode;
                         let actions = app.handle_key(key);
+                        let statusline_dirty = app.turn_mode != prev_mode
+                            || app.model != prev_model
+                            || app.reasoning_effort != prev_effort
+                            || app.sandbox_mode != prev_sandbox;
                         for action in actions {
                             match action {
                                 AppAction::CopySelection { start, end } => {
@@ -620,6 +658,16 @@ pub async fn run_tui(
                                 }
                             }
                         }
+                        if statusline_dirty && !app.is_working {
+                            spawn_statusline_refresh(
+                                statusline_cmd.as_deref(),
+                                &app,
+                                &workspace,
+                                &notice_tx,
+                                &mut statusline_gen,
+                                &mut statusline_task,
+                            );
+                        }
                     }
                     Event::Paste(text) => {
                         if app.overlay.is_none() {
@@ -651,6 +699,9 @@ pub async fn run_tui(
         }
     }
 
+    if let Some(task) = statusline_task.take() {
+        task.abort();
+    }
     if let Some(cancel) = active_cancel.take() {
         cancel.cancel();
     }
@@ -661,7 +712,7 @@ pub async fn run_tui(
 }
 
 #[allow(clippy::too_many_lines)]
-fn apply_worker_notice(app: &mut TuiApp, notice: WorkerNotice) {
+fn apply_worker_notice(app: &mut TuiApp, notice: WorkerNotice, statusline_gen: u64) -> bool {
     match notice {
         WorkerNotice::SessionChanged {
             session_id,
@@ -669,8 +720,10 @@ fn apply_worker_notice(app: &mut TuiApp, notice: WorkerNotice) {
             note,
         } => {
             app.session_id = session_id;
+            app.custom_statusline = None;
             app.load_history_messages(&messages);
             app.push_notice(NotifyLevel::Info, note);
+            return true;
         }
         WorkerNotice::CompactFinished(Ok(Some((before, after)))) => {
             app.is_working = false;
@@ -791,8 +844,10 @@ fn apply_worker_notice(app: &mut TuiApp, notice: WorkerNotice) {
             app.set_toast("✓ Rewound checkpoint");
             app.push_notice(NotifyLevel::Info, note);
         }
-        WorkerNotice::StatuslineUpdated(text) => {
-            app.custom_statusline = text;
+        WorkerNotice::StatuslineUpdated { generation, text } => {
+            if generation == statusline_gen {
+                app.custom_statusline = text;
+            }
         }
         WorkerNotice::InfoMessage(msg) => {
             app.push_notice(NotifyLevel::Info, msg);
@@ -801,6 +856,7 @@ fn apply_worker_notice(app: &mut TuiApp, notice: WorkerNotice) {
             app.push_notice(NotifyLevel::Error, msg);
         }
     }
+    false
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1371,10 +1427,17 @@ fn spawn_statusline_refresh(
     app: &TuiApp,
     workspace: &Path,
     notice_tx: &mpsc::UnboundedSender<WorkerNotice>,
+    statusline_gen: &mut u64,
+    statusline_task: &mut Option<tokio::task::JoinHandle<()>>,
 ) {
     let Some(cmd) = command.map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
+    if let Some(prev) = statusline_task.take() {
+        prev.abort();
+    }
+    *statusline_gen = statusline_gen.wrapping_add(1);
+    let generation = *statusline_gen;
     let turn_mode = match &app.turn_mode {
         TurnMode::Agent => "agent",
         TurnMode::Ask => "ask",
@@ -1404,8 +1467,68 @@ fn spawn_statusline_refresh(
     let command_str = cmd.to_string();
     let workspace_dir = workspace.to_path_buf();
     let tx = notice_tx.clone();
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let rendered = render_statusline(&command_str, &ctx, &workspace_dir).await;
-        let _ = tx.send(WorkerNotice::StatuslineUpdated(rendered));
+        let _ = tx.send(WorkerNotice::StatuslineUpdated {
+            generation,
+            text: rendered,
+        });
     });
+    *statusline_task = Some(handle);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn statusline_generation_drops_stale_updates_and_clears_on_session_change() {
+        let mut app = TuiApp::new(AppInit {
+            session_id: Uuid::nil(),
+            provider: "perturn".to_string(),
+            model: "auto".to_string(),
+            workspace: PathBuf::from("/workspace/demo"),
+            turn_mode: TurnMode::Agent,
+            options: TuiOptions {
+                skip_startup_animation: true,
+                ..TuiOptions::default()
+            },
+            initial_messages: Vec::new(),
+        });
+
+        // Stale generation (1 != 2) is ignored.
+        assert!(!apply_worker_notice(
+            &mut app,
+            WorkerNotice::StatuslineUpdated {
+                generation: 1,
+                text: Some("stale".to_string()),
+            },
+            2,
+        ));
+        assert!(app.custom_statusline.is_none());
+
+        // Matching generation applies.
+        assert!(!apply_worker_notice(
+            &mut app,
+            WorkerNotice::StatuslineUpdated {
+                generation: 2,
+                text: Some("fresh".to_string()),
+            },
+            2,
+        ));
+        assert_eq!(app.custom_statusline.as_deref(), Some("fresh"));
+
+        // SessionChanged clears custom_statusline and returns true to trigger refresh.
+        assert!(apply_worker_notice(
+            &mut app,
+            WorkerNotice::SessionChanged {
+                session_id: Uuid::now_v7(),
+                messages: Vec::new(),
+                note: "Switched".to_string(),
+            },
+            2,
+        ));
+        assert!(app.custom_statusline.is_none());
+    }
 }

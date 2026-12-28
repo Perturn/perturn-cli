@@ -16,11 +16,14 @@ use grep_searcher::sinks::UTF8;
 use ignore::WalkBuilder;
 use perturn_protocol::{ToolResultContent, UiRequest, UiResponse};
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 use crate::context::{TodoItem, ToolContext, compute_file_diff};
 use crate::images::load_image_or_svg;
 use crate::lsp::collect_post_edit_diagnostics;
-use crate::sandbox::{SandboxCommand, build_sandboxed_command_detailed};
+use crate::sandbox::{
+    SandboxBackend, SandboxCommand, SandboxMode, build_sandboxed_command_detailed,
+};
 use crate::truncate::{DEFAULT_MAX_OUTPUT_BYTES, bound_output};
 use crate::{Tool, ToolError, ToolOutput, ToolSpec};
 
@@ -495,6 +498,28 @@ fn looks_like_foreground_daemon(cmd: &str) -> Option<&'static str> {
     None
 }
 
+/// Maximum bytes read from each of stdout and stderr for a single `bash` invocation (2 MiB).
+const MAX_BASH_STREAM_BYTES: u64 = 2 * 1024 * 1024;
+
+async fn read_bounded_stream<R: AsyncRead + Unpin>(
+    pipe: Option<R>,
+    limit: u64,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let Some(pipe) = pipe else {
+        return Ok((Vec::new(), false));
+    };
+    let mut buf = Vec::new();
+    let mut limited = pipe.take(limit.saturating_add(1));
+    limited.read_to_end(&mut buf).await?;
+    let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
+    if buf.len() > limit_usize {
+        buf.truncate(limit_usize);
+        Ok((buf, true))
+    } else {
+        Ok((buf, false))
+    }
+}
+
 fn build_bash_command(command: &str, ctx: &ToolContext) -> SandboxCommand {
     let mut built =
         build_sandboxed_command_detailed(command, &ctx.workspace_root, ctx.sandbox_mode);
@@ -505,6 +530,43 @@ fn build_bash_command(command: &str, ctx: &ToolContext) -> SandboxCommand {
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     built
+}
+
+fn format_bash_output(
+    fallback_reason: Option<&str>,
+    code: i32,
+    stdout_bytes: &[u8],
+    stdout_truncated: bool,
+    stderr_bytes: &[u8],
+    stderr_truncated: bool,
+) -> String {
+    let stdout = String::from_utf8_lossy(stdout_bytes);
+    let stderr = String::from_utf8_lossy(stderr_bytes);
+    let mut combined = String::new();
+    if let Some(note) = fallback_reason {
+        let _ = writeln!(combined, "[sandbox note: {note}]");
+    }
+    let _ = writeln!(combined, "exit_code: {code}");
+    if !stdout.is_empty() {
+        combined.push_str(&stdout);
+        if !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+    }
+    if stdout_truncated {
+        combined.push_str("... (stdout truncated at 2 MiB)\n");
+    }
+    if !stderr.is_empty() || stderr_truncated {
+        combined.push_str("--- stderr ---\n");
+        combined.push_str(&stderr);
+        if stderr_truncated {
+            if !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str("... (stderr truncated at 2 MiB)\n");
+        }
+    }
+    combined
 }
 
 #[async_trait]
@@ -540,17 +602,46 @@ impl Tool for BashTool {
             .clamp(1, 600);
 
         let mut built = build_bash_command(command, ctx);
+        if ctx.sandbox_mode != SandboxMode::Off
+            && built.backend == SandboxBackend::FallbackUnwrapped
+        {
+            return Ok(ToolOutput::error(format!(
+                "sandbox {} requested but no OS sandbox backend is available: {}",
+                ctx.sandbox_mode,
+                built.fallback_reason.as_deref().unwrap_or("unavailable")
+            )));
+        }
 
-        let child = built
+        let mut child = built
             .command
             .spawn()
             .map_err(|e| ToolError::Execution(format!("spawn shell: {e}")))?;
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
 
-        let output = tokio::select! {
+        let run_fut = async {
+            let (stdout_res, stderr_res, status_res) = tokio::join!(
+                read_bounded_stream(stdout_pipe, MAX_BASH_STREAM_BYTES),
+                read_bounded_stream(stderr_pipe, MAX_BASH_STREAM_BYTES),
+                child.wait(),
+            );
+            let (stdout_bytes, stdout_truncated) = stdout_res?;
+            let (stderr_bytes, stderr_truncated) = stderr_res?;
+            let status = status_res?;
+            Ok::<_, std::io::Error>((
+                status,
+                stdout_bytes,
+                stdout_truncated,
+                stderr_bytes,
+                stderr_truncated,
+            ))
+        };
+
+        let (status, stdout_bytes, stdout_truncated, stderr_bytes, stderr_truncated) = tokio::select! {
             () = ctx.cancel.cancelled() => {
                 return Ok(ToolOutput::error("command aborted"));
             }
-            res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()) => {
+            res = tokio::time::timeout(Duration::from_secs(timeout_secs), run_fut) => {
                 match res {
                     Ok(Ok(out)) => out,
                     Ok(Err(e)) => return Err(ToolError::Execution(format!("wait shell: {e}"))),
@@ -563,25 +654,19 @@ impl Tool for BashTool {
             }
         };
 
-        let code = output.status.code().unwrap_or(-1);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let mut combined = format!("exit_code: {code}\n");
-        if !stdout.is_empty() {
-            combined.push_str(&stdout);
-            if !combined.ends_with('\n') {
-                combined.push('\n');
-            }
-        }
-        if !stderr.is_empty() {
-            combined.push_str("--- stderr ---\n");
-            combined.push_str(&stderr);
-        }
+        let combined = format_bash_output(
+            built.fallback_reason.as_deref(),
+            status.code().unwrap_or(-1),
+            &stdout_bytes,
+            stdout_truncated,
+            &stderr_bytes,
+            stderr_truncated,
+        );
 
         let (bounded, overflow_path) = bound_output(&combined, DEFAULT_MAX_OUTPUT_BYTES);
         Ok(ToolOutput {
             content: vec![ToolResultContent::Text { text: bounded }],
-            is_error: !output.status.success(),
+            is_error: !status.success(),
             diff: None,
             overflow_path,
         })
@@ -819,8 +904,6 @@ mod tests {
     use perturn_protocol::TurnMode;
     use tempfile::tempdir;
 
-    use crate::sandbox::{SandboxBackend, SandboxMode};
-
     #[tokio::test]
     async fn bash_tool_scrubs_openai_api_key_in_workspace_write_mode() {
         let dir = tempdir().expect("tempdir");
@@ -859,9 +942,39 @@ mod tests {
             .execute(json!({"command": check_cmd}), &ws_ctx)
             .await
             .expect("bash workspace-write execution");
-        assert!(!res.is_error, "unexpected error output: {:?}", res.content);
         let rendered = format!("{:?}", res.content);
-        assert!(rendered.contains("SCRUBBED"), "output was: {rendered}");
-        assert!(!rendered.contains("LEAKED"), "output was: {rendered}");
+        if ws_built.backend == SandboxBackend::FallbackUnwrapped {
+            assert!(res.is_error, "expected fail-closed error when unwrapped");
+            assert!(
+                rendered.contains("no OS sandbox backend is available"),
+                "output was: {rendered}"
+            );
+        } else {
+            assert!(!res.is_error, "unexpected error output: {:?}", res.content);
+            assert!(rendered.contains("SCRUBBED"), "output was: {rendered}");
+            assert!(!rendered.contains("LEAKED"), "output was: {rendered}");
+            if ws_built.fallback_reason.is_some() {
+                assert!(
+                    rendered.contains("[sandbox note:"),
+                    "expected sandbox note in output: {rendered}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_bounded_stream_caps_output_at_limit() {
+        let payload = vec![b'a'; 128];
+        let (within, trunc_within) = read_bounded_stream(Some(payload.as_slice()), 128)
+            .await
+            .expect("within limit");
+        assert_eq!(within.len(), 128);
+        assert!(!trunc_within);
+
+        let (capped, trunc_over) = read_bounded_stream(Some(payload.as_slice()), 64)
+            .await
+            .expect("over limit");
+        assert_eq!(capped.len(), 64);
+        assert!(trunc_over);
     }
 }

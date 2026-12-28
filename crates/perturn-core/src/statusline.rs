@@ -24,50 +24,6 @@ pub const MAX_STATUSLINE_CHARS: usize = 120;
 /// Hard upper bound on stdout bytes read from a statusline command (16 KiB).
 const MAX_STATUSLINE_STDOUT_BYTES: u64 = 16 * 1024;
 
-/// Explicit secret environment variable names always removed before running a statusline command.
-const EXPLICIT_SECRET_ENV_VARS: &[&str] = &[
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "OPENROUTER_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "PERTURN_API_KEY",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AWS_ACCESS_KEY_ID",
-    "GITHUB_TOKEN",
-    "GH_TOKEN",
-    "GITLAB_TOKEN",
-    "NPM_TOKEN",
-    "CARGO_REGISTRY_TOKEN",
-    "HF_TOKEN",
-    "AZURE_OPENAI_API_KEY",
-    "MISTRAL_API_KEY",
-    "GROQ_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "XAI_API_KEY",
-    "COHERE_API_KEY",
-    "STRIPE_SECRET_KEY",
-    "DATABASE_URL",
-];
-
-/// Suffixes identifying environment variables that likely contain credentials or tokens.
-const SENSITIVE_ENV_SUFFIXES: &[&str] = &[
-    "_API_KEY",
-    "_API_TOKEN",
-    "_SECRET",
-    "_SECRET_KEY",
-    "_ACCESS_KEY",
-    "_PRIVATE_KEY",
-    "_AUTH_TOKEN",
-    "_BEARER_TOKEN",
-    "_PASSWORD",
-    "_PASSWD",
-    "_TOKEN",
-    "_CREDENTIAL",
-    "_CREDENTIALS",
-];
-
 /// Session telemetry snapshot passed as JSON on stdin to a custom `statusline_command`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StatuslineContext {
@@ -90,16 +46,7 @@ pub struct StatuslineContext {
 
 /// Returns `true` if `name` is a known or pattern-matched sensitive secret environment variable.
 pub fn is_sensitive_env_name(name: &str) -> bool {
-    let upper = name.trim().to_ascii_uppercase();
-    if upper.is_empty() {
-        return false;
-    }
-    if EXPLICIT_SECRET_ENV_VARS.contains(&upper.as_str()) {
-        return true;
-    }
-    SENSITIVE_ENV_SUFFIXES
-        .iter()
-        .any(|suffix| upper.ends_with(suffix))
+    perturn_tools::is_sensitive_env_name(name)
 }
 
 /// Executes `command` inside `cwd` with [`DEFAULT_STATUSLINE_TIMEOUT_MS`] timeout and returns the
@@ -185,7 +132,7 @@ fn build_statusline_command(command: &str, cwd: &Path) -> Command {
 }
 
 fn scrub_secret_env(cmd: &mut Command) {
-    for var in EXPLICIT_SECRET_ENV_VARS {
+    for var in perturn_tools::SCRUBBED_SECRET_ENV_VARS {
         cmd.env_remove(var);
     }
     for (key, _) in env::vars_os() {
@@ -201,11 +148,12 @@ async fn drive_statusline_io(
     stdout: Option<tokio::process::ChildStdout>,
     stdin_bytes: Vec<u8>,
 ) -> (Vec<u8>, std::io::Result<std::process::ExitStatus>) {
-    if let Some(mut s) = stdin {
-        let _ = s.write_all(&stdin_bytes).await;
-        let _ = s.shutdown().await;
-        drop(s);
-    }
+    let in_fut = async move {
+        if let Some(mut s) = stdin {
+            let _ = s.write_all(&stdin_bytes).await;
+            let _ = s.shutdown().await;
+        }
+    };
     let out_fut = async move {
         let mut buf = Vec::new();
         if let Some(r) = stdout {
@@ -214,11 +162,24 @@ async fn drive_statusline_io(
         }
         buf
     };
-    tokio::join!(out_fut, child.wait())
+    let ((), out_bytes, status_res) = tokio::join!(in_fut, out_fut, child.wait());
+    (out_bytes, status_res)
 }
 
-/// Strips ANSI escape sequences and control characters, selects the first non-empty line, trims
-/// surrounding whitespace, and truncates cleanly to [`MAX_STATUSLINE_CHARS`] characters (`…`).
+const fn is_bidi_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+    )
+}
+
+/// Strips ANSI escape sequences, control characters, and Unicode BiDi override format chars,
+/// selects the first non-empty line, trims surrounding whitespace, and truncates cleanly to
+/// [`MAX_STATUSLINE_CHARS`] characters (`…`).
 pub fn sanitize_statusline_output(raw: &str) -> Option<String> {
     let stripped = strip_ansi_sequences(raw);
     for line in stripped.lines() {
@@ -226,7 +187,7 @@ pub fn sanitize_statusline_output(raw: &str) -> Option<String> {
         for ch in line.chars() {
             if ch == '\t' {
                 cleaned.push(' ');
-            } else if !ch.is_control() {
+            } else if !ch.is_control() && !is_bidi_format_char(ch) {
                 cleaned.push(ch);
             }
         }
@@ -333,6 +294,13 @@ mod tests {
         let truncated = sanitize_statusline_output(&long).expect("truncated");
         assert_eq!(truncated.chars().count(), MAX_STATUSLINE_CHARS);
         assert!(truncated.ends_with('…'));
+
+        // Unicode BiDi override format chars must be stripped.
+        let bidi = "safe\u{202E}evil\u{202C}\u{2066}iso\u{2069}\u{200E}\u{200F}\u{061C}ok";
+        assert_eq!(
+            sanitize_statusline_output(bidi).as_deref(),
+            Some("safeevilisook")
+        );
     }
 
     #[test]

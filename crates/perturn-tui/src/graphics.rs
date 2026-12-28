@@ -12,6 +12,8 @@ use base64::engine::general_purpose::STANDARD;
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView as _, ImageFormat};
 
+use crate::images::{MAX_IMAGE_LONG_EDGE, decode_bounded_base64_image};
+
 /// Maximum base64 payload bytes per Kitty Graphics APC chunk (spec limit is 4096).
 pub const KITTY_CHUNK_SIZE: usize = 4096;
 /// Default maximum pixel width for Sixel rendering to keep escape payloads compact and responsive.
@@ -20,6 +22,8 @@ pub const DEFAULT_SIXEL_MAX_PX_W: u32 = 480;
 pub const DEFAULT_SIXEL_MAX_PX_H: u32 = 280;
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const MAX_NATIVE_PNG_PASSTHROUGH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ITERM2_LABEL_CHARS: usize = 64;
 const SIXEL_BG: (u8, u8, u8) = (18, 22, 31);
 const SIXEL_LEVEL_PCT: [u8; 4] = [0, 33, 67, 100];
 const SIXEL_PALETTE_SIZE: usize = 64;
@@ -252,12 +256,28 @@ pub fn encode_iterm2_png(png_bytes: &[u8], label: &str, cols: u16, rows: u16) ->
 
     let cols = cols.max(1);
     let rows = rows.max(1);
-    let b64_label = STANDARD.encode(label.as_bytes());
+    let safe_label = sanitize_iterm2_label(label);
+    let b64_label = STANDARD.encode(safe_label.as_bytes());
     let b64_png = STANDARD.encode(png_bytes);
     let len = png_bytes.len();
     format!(
         "\x1b]1337;File=name={b64_label};size={len};width={cols};height={rows};inline=1:{b64_png}\x07"
     )
+}
+
+fn sanitize_iterm2_label(label: &str) -> String {
+    let base = label.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(MAX_ITERM2_LABEL_CHARS)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "image.png".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Encodes `img` into a Sixel DCS escape sequence (`\x1bPq...\x1b\\`), resizing within
@@ -373,10 +393,10 @@ pub fn encode_native_image(
 
 /// Decodes a base64 image payload and encodes it for `protocol`.
 ///
-/// Passes raw PNG bytes through directly without re-encoding when the decoded payload already
-/// starts with the PNG magic header (`\x89PNG\r\n\x1a\n`), re-encoding other formats (JPEG, WebP,
-/// GIF) to PNG for Kitty/iTerm2. Returns `None` for [`TerminalGraphicsProtocol::HalfBlock`] or
-/// invalid image data.
+/// Enforces bounded decode size and strict image dimension/allocation limits, resizes images
+/// larger than [`MAX_IMAGE_LONG_EDGE`] (or PNGs larger than 4 MiB) before passing them to
+/// Kitty/iTerm2, and passes smaller PNG bytes through without re-encoding. Returns `None` for
+/// [`TerminalGraphicsProtocol::HalfBlock`] or invalid/oversized image data.
 pub fn encode_native_from_base64(
     data_base64: &str,
     label: &str,
@@ -388,19 +408,38 @@ pub fn encode_native_from_base64(
         return None;
     }
 
-    let raw = STANDARD.decode(data_base64.trim()).ok()?;
-    let img = image::load_from_memory(&raw).ok()?;
+    let (raw, img) = decode_bounded_base64_image(data_base64)?;
+    let (w, h) = img.dimensions();
+    let oversized_dims = w > MAX_IMAGE_LONG_EDGE || h > MAX_IMAGE_LONG_EDGE;
+    let oversized_bytes = raw.len() > MAX_NATIVE_PNG_PASSTHROUGH_BYTES;
+
+    let resized = if matches!(protocol, TerminalGraphicsProtocol::Sixel) {
+        None
+    } else if oversized_dims {
+        Some(img.resize(
+            MAX_IMAGE_LONG_EDGE,
+            MAX_IMAGE_LONG_EDGE,
+            FilterType::Triangle,
+        ))
+    } else if oversized_bytes {
+        let target = (MAX_IMAGE_LONG_EDGE / 2).max(1);
+        Some(img.resize(target, target, FilterType::Triangle))
+    } else {
+        None
+    };
+    let target_img = resized.as_ref().unwrap_or(&img);
+
     let png_bytes: Cow<'_, [u8]> = if matches!(protocol, TerminalGraphicsProtocol::Sixel) {
         Cow::Borrowed(&[])
-    } else if raw.starts_with(PNG_MAGIC) {
+    } else if raw.starts_with(PNG_MAGIC) && !oversized_dims && !oversized_bytes {
         Cow::Borrowed(&raw)
     } else {
         let mut buf = Cursor::new(Vec::new());
-        img.write_to(&mut buf, ImageFormat::Png).ok()?;
+        target_img.write_to(&mut buf, ImageFormat::Png).ok()?;
         Cow::Owned(buf.into_inner())
     };
 
-    encode_native_image(&img, &png_bytes, label, protocol, cols, rows)
+    encode_native_image(target_img, &png_bytes, label, protocol, cols, rows)
 }
 
 struct SixelGrid<'a> {
@@ -875,5 +914,60 @@ mod tests {
             .expect("kitty header");
         let decoded_png = STANDARD.decode(payload_b64).expect("decode re-encoded png");
         assert!(decoded_png.starts_with(PNG_MAGIC));
+    }
+
+    #[test]
+    fn sanitizes_iterm2_label_and_resizes_oversized_native_png() {
+        let payload = b"\x89PNG\r\n\x1a\nhello";
+        let seq = encode_iterm2_png(
+            payload,
+            "C:\\Users\\dev\\sub/dir\\bad\x07\x1bname.png",
+            20,
+            8,
+        );
+        let expected_name = STANDARD.encode("badname.png");
+        assert!(seq.contains(&format!("name={expected_name};")));
+
+        let seq_ctrl = encode_iterm2_png(payload, "/tmp/\x07\x1b\n", 20, 8);
+        let fallback_name = STANDARD.encode("image.png");
+        assert!(seq_ctrl.contains(&format!("name={fallback_name};")));
+
+        let long_label = format!("/var/tmp/{}.png", "x".repeat(100));
+        let seq_long = encode_iterm2_png(payload, &long_label, 20, 8);
+        let expected_long = STANDARD.encode("x".repeat(MAX_ITERM2_LABEL_CHARS));
+        assert!(seq_long.contains(&format!("name={expected_long};")));
+
+        // Oversized PNG (> MAX_IMAGE_LONG_EDGE) is resized before Kitty emission.
+        let wide_b64 = make_png_base64(MAX_IMAGE_LONG_EDGE + 400, 200, Rgba([10, 20, 30, 255]));
+        let kitty = encode_native_from_base64(
+            &wide_b64,
+            "wide.png",
+            TerminalGraphicsProtocol::Kitty,
+            40,
+            10,
+        )
+        .expect("resized kitty");
+        let reassembled: String = kitty
+            .split("\x1b\\")
+            .filter(|s| !s.is_empty())
+            .map(|frame| frame.split_once(';').expect("chunk sep").1)
+            .collect();
+        let out_png = STANDARD.decode(reassembled).expect("decode kitty png");
+        let decoded = image::load_from_memory(&out_png).expect("valid resized png");
+        assert!(decoded.width() <= MAX_IMAGE_LONG_EDGE);
+        assert!(decoded.height() <= MAX_IMAGE_LONG_EDGE);
+
+        // Payloads exceeding 16 MiB are rejected before decoding.
+        let huge_b64 = "A".repeat(crate::images::MAX_DECODED_IMAGE_BYTES.div_ceil(3) * 4 + 4);
+        assert!(
+            encode_native_from_base64(
+                &huge_b64,
+                "huge.png",
+                TerminalGraphicsProtocol::Kitty,
+                20,
+                8
+            )
+            .is_none()
+        );
     }
 }

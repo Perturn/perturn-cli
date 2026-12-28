@@ -15,6 +15,8 @@
 //!   `session/prompt` JSON-RPC response.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,7 +32,10 @@ use perturn_tools::{UiPromptHandler, summarize_tool_call};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite,
+    AsyncWriteExt as _, BufReader,
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -42,6 +47,7 @@ use crate::agent::AgentSession;
 pub const ACP_PROTOCOL_VERSION: u32 = 1;
 
 const PERMISSION_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 /// Native Agent Client Protocol (ACP) JSON-RPC 2.0 server wrapping an [`AgentSession`].
 pub struct AcpServer {
@@ -162,12 +168,14 @@ impl AcpTransport {
         params: Value,
         cancel: &CancellationToken,
     ) -> Result<Value, RpcError> {
-        let id = self.next_request_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
-        if let Ok(mut guard) = self.pending_client_calls.lock() {
-            guard.insert(id, tx);
+        if cancel.is_cancelled() {
+            return Err(RpcError::new(
+                error_codes::HOST_CALL_FAILED,
+                "request cancelled",
+            ));
         }
 
+        let id = self.next_request_id.fetch_add(1, Ordering::SeqCst);
         let req = RpcRequest::request(json!(id), method, params);
         let line = serde_json::to_string(&req).map_err(|e| {
             RpcError::new(
@@ -175,6 +183,12 @@ impl AcpTransport {
                 format!("encode ACP request '{method}': {e}"),
             )
         })?;
+
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut guard) = self.pending_client_calls.lock() {
+            guard.insert(id, tx);
+        }
+
         if !self.send_raw(line) {
             self.remove_pending(id);
             return Err(RpcError::new(
@@ -464,7 +478,10 @@ impl ActorState {
                     }
                     self.is_working.store(false, Ordering::SeqCst);
                 }
-                ActorCmd::Shutdown => break,
+                ActorCmd::Shutdown => {
+                    session.notify_stop("acp_shutdown").await;
+                    break;
+                }
             }
         }
     }
@@ -527,6 +544,7 @@ impl ActorState {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_acp_streams_with_mode<R, W>(
     mut session: AgentSession,
     initial_mode: TurnMode,
@@ -550,6 +568,7 @@ where
         }
     });
 
+    let workspace = session.workspace().to_path_buf();
     let transport = Arc::new(AcpTransport::new(out_tx));
     let active_session_id = Arc::new(Mutex::new(session.session_id()));
     let active_mode = Arc::new(Mutex::new(initial_mode));
@@ -575,19 +594,30 @@ where
     let ctx = DispatchCtx {
         transport: &transport,
         cmd_tx: &cmd_tx,
+        workspace: &workspace,
         active_session_id: &active_session_id,
         active_mode: &active_mode,
         active_cancel: &active_cancel,
         is_working: &is_working,
     };
 
-    let mut lines = BufReader::new(reader).lines();
+    let mut reader = BufReader::new(reader);
     let mut read_err: Option<std::io::Error> = None;
 
     loop {
-        let next_line = match lines.next_line().await {
-            Ok(Some(line)) => line,
-            Ok(None) => break,
+        let next_line = match read_bounded_line(&mut reader, MAX_FRAME_BYTES).await {
+            Ok(BoundedLine::Line(line)) => line,
+            Ok(BoundedLine::TooLong) => {
+                transport.send_response(&RpcResponse::err(
+                    Value::Null,
+                    RpcError::new(
+                        error_codes::INVALID_REQUEST,
+                        format!("ACP JSON-RPC frame exceeds {MAX_FRAME_BYTES} byte limit"),
+                    ),
+                ));
+                continue;
+            }
+            Ok(BoundedLine::Eof) => break,
             Err(err) => {
                 read_err = Some(err);
                 break;
@@ -731,6 +761,16 @@ async fn forward_turn_events(
             }
             AgentEvent::Error { message, .. } => {
                 tracing::warn!("ACP turn error: {message}");
+                if !message.trim().is_empty() {
+                    send_session_update(
+                        transport,
+                        session_id,
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": format!("[error] {message}\n") },
+                        }),
+                    );
+                }
             }
             AgentEvent::MessageDelta { .. }
             | AgentEvent::ThinkingDelta { .. }
@@ -822,6 +862,7 @@ fn emit_tool_finished_update(
 struct DispatchCtx<'a> {
     transport: &'a Arc<AcpTransport>,
     cmd_tx: &'a mpsc::UnboundedSender<ActorCmd>,
+    workspace: &'a Path,
     active_session_id: &'a Arc<Mutex<Uuid>>,
     active_mode: &'a Arc<Mutex<TurnMode>>,
     active_cancel: &'a Arc<Mutex<Option<CancellationToken>>>,
@@ -836,9 +877,19 @@ async fn handle_inbound_request(req: &RpcRequest, ctx: &DispatchCtx<'_>) -> bool
             false
         }
         "session/cancel" => {
-            cancel_active_turn(ctx.active_cancel);
-            if let Some(id) = req.id.clone() {
-                ctx.transport.send_response(&RpcResponse::ok(id, json!({})));
+            let parsed: Result<CancelParams, RpcError> = parse_params(&req.params);
+            match parsed.and_then(|p| {
+                validate_active_session_id(p.session_id.as_deref(), ctx.active_session_id)
+            }) {
+                Ok(_) => {
+                    cancel_active_turn(ctx.active_cancel);
+                    if let Some(id) = req.id.clone() {
+                        ctx.transport.send_response(&RpcResponse::ok(id, json!({})));
+                    }
+                }
+                Err(err) => {
+                    send_optional_err(ctx.transport, req.id.clone(), err);
+                }
             }
             false
         }
@@ -984,7 +1035,10 @@ async fn handle_sync_request(req: &RpcRequest, ctx: &DispatchCtx<'_>) -> Result<
 }
 
 async fn handle_new_session(params: &Value, ctx: &DispatchCtx<'_>) -> Result<Value, RpcError> {
-    let _params: NewSessionParams = parse_params(params)?;
+    let parsed: NewSessionParams = parse_params(params)?;
+    if let Some(raw_cwd) = parsed.cwd.as_deref() {
+        validate_acp_cwd(raw_cwd, ctx.workspace)?;
+    }
     if ctx.is_working.load(Ordering::SeqCst) {
         return Err(RpcError::new(
             error_codes::TURN_BUSY,
@@ -1003,6 +1057,9 @@ async fn handle_new_session(params: &Value, ctx: &DispatchCtx<'_>) -> Result<Val
 
 async fn handle_load_session(params: &Value, ctx: &DispatchCtx<'_>) -> Result<Value, RpcError> {
     let parsed: LoadSessionParams = parse_params(params)?;
+    if let Some(raw_cwd) = parsed.cwd.as_deref() {
+        validate_acp_cwd(raw_cwd, ctx.workspace)?;
+    }
     if ctx.is_working.load(Ordering::SeqCst) {
         return Err(RpcError::new(
             error_codes::TURN_BUSY,
@@ -1031,6 +1088,8 @@ async fn handle_load_session(params: &Value, ctx: &DispatchCtx<'_>) -> Result<Va
 
 fn handle_set_mode(params: &Value, ctx: &DispatchCtx<'_>) -> Result<Value, RpcError> {
     let parsed: SetModeParams = parse_params(params)?;
+    let active_id =
+        validate_active_session_id(parsed.session_id.as_deref(), ctx.active_session_id)?;
     let mode = parse_mode_id(&parsed.mode_id).ok_or_else(|| {
         RpcError::new(
             error_codes::INVALID_PARAMS,
@@ -1044,14 +1103,7 @@ fn handle_set_mode(params: &Value, ctx: &DispatchCtx<'_>) -> Result<Value, RpcEr
     if let Ok(mut g) = ctx.active_mode.lock() {
         *g = mode;
     }
-    let sid = match parsed.session_id.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => raw.trim().to_string(),
-        _ => ctx
-            .active_session_id
-            .lock()
-            .map_or_else(|_| Uuid::nil(), |g| *g)
-            .to_string(),
-    };
+    let sid = active_id.to_string();
     send_session_update(
         ctx.transport,
         &sid,
@@ -1092,7 +1144,6 @@ async fn handle_set_model(params: &Value, ctx: &DispatchCtx<'_>) -> Result<Value
 #[derive(Debug, Default, Deserialize)]
 struct NewSessionParams {
     #[serde(default)]
-    #[allow(dead_code)]
     cwd: Option<String>,
     #[serde(default, rename = "mcpServers")]
     #[allow(dead_code)]
@@ -1104,8 +1155,13 @@ struct LoadSessionParams {
     #[serde(rename = "sessionId")]
     session_id: String,
     #[serde(default)]
-    #[allow(dead_code)]
     cwd: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CancelParams {
+    #[serde(default, rename = "sessionId")]
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1131,6 +1187,106 @@ struct SetModelParams {
     session_id: Option<String>,
     #[serde(rename = "modelId", alias = "model")]
     model_id: String,
+}
+
+enum BoundedLine {
+    Line(String),
+    TooLong,
+    Eof,
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let n = (&mut *reader)
+        .take(limit)
+        .read_until(b'\n', &mut buf)
+        .await?;
+    if n == 0 {
+        return Ok(BoundedLine::Eof);
+    }
+    let ended_with_newline = buf.last() == Some(&b'\n');
+    if buf.len() > max_bytes && !ended_with_newline {
+        loop {
+            let chunk = reader.fill_buf().await?;
+            if chunk.is_empty() {
+                break;
+            }
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                Pin::new(&mut *reader).consume(pos + 1);
+                break;
+            }
+            let len = chunk.len();
+            Pin::new(&mut *reader).consume(len);
+        }
+        return Ok(BoundedLine::TooLong);
+    }
+    if ended_with_newline {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    }
+    let line = String::from_utf8(buf).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid UTF-8 frame: {e}"),
+        )
+    })?;
+    Ok(BoundedLine::Line(line))
+}
+
+fn validate_acp_cwd(raw: &str, workspace: &Path) -> Result<(), RpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let requested = Path::new(trimmed);
+    let matches = match (requested.canonicalize(), workspace.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => requested == workspace,
+    };
+    if !matches {
+        return Err(RpcError::new(
+            error_codes::INVALID_PARAMS,
+            format!(
+                "requested cwd '{trimmed}' does not match active workspace '{}'",
+                workspace.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_active_session_id(
+    requested: Option<&str>,
+    active_session_id: &Arc<Mutex<Uuid>>,
+) -> Result<Uuid, RpcError> {
+    let active = active_session_id
+        .lock()
+        .map_or_else(|_| Uuid::nil(), |g| *g);
+    if let Some(raw) = requested
+        && !raw.trim().is_empty()
+    {
+        let parsed = Uuid::parse_str(raw.trim()).map_err(|e| {
+            RpcError::new(
+                error_codes::INVALID_PARAMS,
+                format!("invalid sessionId UUID '{raw}': {e}"),
+            )
+        })?;
+        if parsed != active {
+            return Err(RpcError::new(
+                error_codes::SESSION_NOT_FOUND,
+                format!("session '{parsed}' is not the active session"),
+            ));
+        }
+    }
+    Ok(active)
 }
 
 fn parse_params<T: DeserializeOwned>(params: &Value) -> Result<T, RpcError> {

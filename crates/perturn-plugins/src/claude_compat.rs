@@ -16,7 +16,7 @@ use crate::PluginError;
 use crate::manifest::{
     AgentSpec, CommandSpec, DEFAULT_HOOK_TIMEOUT_MS, FilesystemCapability, HookEvent, HookSpec,
     McpTransportKind, PluginCapabilities, PluginManifest, PluginMcpServerSpec, PluginMeta,
-    is_valid_plugin_id, plugin_id_slug, validate_relative_plugin_path,
+    is_valid_plugin_id, plugin_id_slug, read_contained_non_symlink, validate_relative_plugin_path,
 };
 
 /// Maximum bytes read from a single rule or skill markdown file (32 KiB).
@@ -93,7 +93,7 @@ pub fn discover_plugin_rules(dir: &Path, plugin_id: &str) -> Vec<DiscoveredRuleA
 
     let mut out = Vec::new();
     for path in paths {
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) = read_contained_non_symlink(dir, &path) else {
             continue;
         };
         let bounded = truncate_utf8(&raw, MAX_ASSET_BYTES);
@@ -131,7 +131,7 @@ pub fn discover_plugin_skills(dir: &Path) -> Vec<DiscoveredSkillAsset> {
     let mut out = Vec::new();
     for skill_dir in dirs {
         let skill_md = skill_dir.join("SKILL.md");
-        let Ok(raw) = fs::read_to_string(&skill_md) else {
+        let Ok(raw) = read_contained_non_symlink(dir, &skill_md) else {
             continue;
         };
         let bounded = truncate_utf8(&raw, MAX_ASSET_BYTES);
@@ -175,8 +175,7 @@ pub fn load_claude_compat_plugin(dir: &Path) -> Result<ClaudePluginLoadResult, P
         )));
     };
 
-    let raw = fs::read_to_string(&manifest_path)
-        .map_err(|e| PluginError::Io(format!("read {}: {e}", manifest_path.display())))?;
+    let raw = read_contained_non_symlink(dir, &manifest_path)?;
     let json: Value = serde_json::from_str(&raw)
         .map_err(|e| PluginError::InvalidManifest(format!("parse plugin.json: {e}")))?;
 
@@ -299,7 +298,7 @@ fn discover_claude_commands(
             .collect();
         files.sort();
         for file in files {
-            let Ok(raw) = fs::read_to_string(&file) else {
+            let Ok(raw) = read_contained_non_symlink(dir, &file) else {
                 continue;
             };
             let (fm, body) = strip_frontmatter(&raw);
@@ -350,7 +349,7 @@ fn discover_claude_agents(
             .collect();
         files.sort();
         for file in files {
-            let Ok(raw) = fs::read_to_string(&file) else {
+            let Ok(raw) = read_contained_non_symlink(dir, &file) else {
                 continue;
             };
             let (fm, body) = strip_frontmatter(&raw);
@@ -418,8 +417,7 @@ fn discover_claude_hooks(
             if !path.is_file() {
                 return Ok(Vec::new());
             }
-            let raw = fs::read_to_string(&path)
-                .map_err(|e| PluginError::Io(format!("read {}: {e}", path.display())))?;
+            let raw = read_contained_non_symlink(dir, &path)?;
             serde_json::from_str::<Value>(&raw)
                 .map_err(|e| PluginError::InvalidManifest(format!("parse hooks json: {e}")))?
         } else if val.is_object() {
@@ -432,8 +430,7 @@ fn discover_claude_hooks(
         if !default_path.is_file() {
             return Ok(Vec::new());
         }
-        let raw = fs::read_to_string(&default_path)
-            .map_err(|e| PluginError::Io(format!("read {}: {e}", default_path.display())))?;
+        let raw = read_contained_non_symlink(dir, &default_path)?;
         serde_json::from_str::<Value>(&raw)
             .map_err(|e| PluginError::InvalidManifest(format!("parse hooks/hooks.json: {e}")))?
     };
@@ -524,8 +521,7 @@ fn discover_claude_mcp_servers(
     let mut sources: Vec<Value> = Vec::new();
     let dot_mcp = dir.join(".mcp.json");
     if dot_mcp.is_file() {
-        let raw = fs::read_to_string(&dot_mcp)
-            .map_err(|e| PluginError::Io(format!("read {}: {e}", dot_mcp.display())))?;
+        let raw = read_contained_non_symlink(dir, &dot_mcp)?;
         let parsed: Value = serde_json::from_str(&raw)
             .map_err(|e| PluginError::InvalidManifest(format!("parse .mcp.json: {e}")))?;
         sources.push(parsed);
@@ -539,8 +535,7 @@ fn discover_claude_mcp_servers(
             validate_relative_plugin_path(clean, "plugin.json mcpServers")?;
             let path = dir.join(clean);
             if path.is_file() {
-                let raw = fs::read_to_string(&path)
-                    .map_err(|e| PluginError::Io(format!("read {}: {e}", path.display())))?;
+                let raw = read_contained_non_symlink(dir, &path)?;
                 let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
                     PluginError::InvalidManifest(format!("parse mcpServers file: {e}"))
                 })?;
