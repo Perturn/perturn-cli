@@ -775,17 +775,18 @@ fn extract_zip(archive_path: &Path, extract_dir: &Path) -> Result<(), String> {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Expand-Archive -LiteralPath $env:PERTURN_ARCHIVE_PATH -DestinationPath $env:PERTURN_EXTRACT_DIR -Force",
+            "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:PERTURN_ARCHIVE_PATH, $env:PERTURN_EXTRACT_DIR)",
         ])
+        .env_remove("PSModulePath")
         .env("PERTURN_ARCHIVE_PATH", archive_path)
         .env("PERTURN_EXTRACT_DIR", extract_dir)
         .output()
-        .map_err(|err| format!("failed to invoke PowerShell Expand-Archive: {err}"))?;
+        .map_err(|err| format!("failed to invoke PowerShell ZipFile extraction: {err}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
-            "PowerShell Expand-Archive failed with status {}: {}",
+            "PowerShell ZipFile extraction failed with status {}: {}",
             output.status,
             stderr.trim()
         ));
@@ -1145,18 +1146,23 @@ mod tests {
     #[cfg(windows)]
     fn create_test_archive(payload_dir: &Path, out_dir: &Path) -> PathBuf {
         let archive_path = out_dir.join("perturn-x86_64-pc-windows-msvc.zip");
-        let status = Command::new("powershell")
+        let output = Command::new("powershell")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "Compress-Archive -Path (Join-Path $env:PERTURN_TEST_SRC '*') -DestinationPath $env:PERTURN_TEST_DST -Force",
+                "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory($env:PERTURN_TEST_SRC, $env:PERTURN_TEST_DST)",
             ])
+            .env_remove("PSModulePath")
             .env("PERTURN_TEST_SRC", payload_dir)
             .env("PERTURN_TEST_DST", &archive_path)
-            .status()
-            .expect("invoke Compress-Archive");
-        assert!(status.success(), "Compress-Archive failed");
+            .output()
+            .expect("invoke ZipFile::CreateFromDirectory");
+        assert!(
+            output.status.success(),
+            "ZipFile::CreateFromDirectory failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         archive_path
     }
 
