@@ -5,7 +5,9 @@
 
 use std::collections::HashMap;
 
-use perturn_protocol::{ContentBlock, Message, Role, TokenUsage, ToolResultContent};
+use perturn_protocol::{
+    ContentBlock, Message, ReasoningEffort, Role, TokenUsage, ToolResultContent,
+};
 use serde_json::{Value, json};
 
 use crate::sse::SseEvent;
@@ -38,8 +40,25 @@ pub fn build_request_body(req: &LlmRequest) -> Value {
         });
     }
 
+    let mut gen_config = serde_json::Map::new();
     if let Some(max) = req.max_tokens {
-        body["generationConfig"] = json!({ "maxOutputTokens": max });
+        gen_config.insert("maxOutputTokens".to_string(), json!(max));
+    }
+    if let Some(effort) = req.reasoning_effort {
+        let budget: u32 = match effort {
+            ReasoningEffort::Off => 0,
+            ReasoningEffort::Low => 2_048,
+            ReasoningEffort::Medium => 8_192,
+            ReasoningEffort::High => 16_384,
+            ReasoningEffort::Max => 24_576,
+        };
+        gen_config.insert(
+            "thinkingConfig".to_string(),
+            json!({ "thinkingBudget": budget }),
+        );
+    }
+    if !gen_config.is_empty() {
+        body["generationConfig"] = Value::Object(gen_config);
     }
 
     if !req.tools.is_empty() {
@@ -291,5 +310,62 @@ impl GeminiStreamDecoder {
                 .unwrap_or_else(|| "STOP".to_string()),
         });
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use perturn_protocol::WireProtocol;
+    use std::collections::BTreeMap;
+
+    fn sample_request(
+        max_tokens: Option<u32>,
+        reasoning_effort: Option<ReasoningEffort>,
+    ) -> LlmRequest {
+        LlmRequest {
+            provider: "gemini".to_string(),
+            wire: WireProtocol::GeminiNative,
+            model: "gemini-2.5-pro".to_string(),
+            system_prompt: "sys".to_string(),
+            messages: vec![Message::user_text("hi")],
+            tools: vec![],
+            max_tokens,
+            reasoning_effort,
+            extra_headers: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_none_omits_thinking_config() {
+        let body = build_request_body(&sample_request(None, None));
+        assert!(body.get("generationConfig").is_none());
+
+        let body_with_max = build_request_body(&sample_request(Some(4_096), None));
+        assert_eq!(body_with_max["generationConfig"]["maxOutputTokens"], 4_096);
+        assert!(
+            body_with_max["generationConfig"]
+                .get("thinkingConfig")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn reasoning_effort_maps_to_gemini_thinking_budget() {
+        let cases = [
+            (ReasoningEffort::Off, 0u32),
+            (ReasoningEffort::Low, 2_048u32),
+            (ReasoningEffort::Medium, 8_192u32),
+            (ReasoningEffort::High, 16_384u32),
+            (ReasoningEffort::Max, 24_576u32),
+        ];
+        for (effort, expected_budget) in cases {
+            let body = build_request_body(&sample_request(Some(4_096), Some(effort)));
+            assert_eq!(body["generationConfig"]["maxOutputTokens"], 4_096);
+            assert_eq!(
+                body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+                expected_budget
+            );
+        }
     }
 }

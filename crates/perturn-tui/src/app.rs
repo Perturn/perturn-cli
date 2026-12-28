@@ -6,13 +6,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use perturn_core::CheckpointRecord;
+use perturn_core::{CheckpointRecord, DiscoveredSkill};
 use perturn_mcp::{McpServerAuth, McpServerConfig, McpServerSnapshot, McpToolPolicy};
 use perturn_plugins::{PluginSlashCommand, PluginSnapshot};
 use perturn_protocol::{
     AgentEvent, ApprovalDecision, ApprovalRisk, AttentionState, ContentBlock, FileDiff, Message,
-    NotifyLevel, Role, SubagentStatus, TokenUsage, ToolResultContent, TurnMode, UiRequest,
-    UiResponse,
+    NotifyLevel, ReasoningEffort, Role, SubagentStatus, TokenUsage, ToolResultContent, TurnMode,
+    UiRequest, UiResponse,
 };
 use perturn_session::SessionSummary;
 use ratatui::style::Color;
@@ -234,8 +234,15 @@ pub enum AppAction {
     Steer(String),
     AbortTurn,
     SwitchModel(String),
+    SetEffort(Option<ReasoningEffort>),
     RefreshModels,
     NewSession,
+    ForkSession(Option<String>),
+    ExportSession(Option<String>),
+    InvokeSkill {
+        name: String,
+        args: String,
+    },
     RequestResumeList,
     RequestSessionsList,
     SwitchSession(Uuid),
@@ -287,6 +294,7 @@ pub struct TuiApp {
     pub workspace: PathBuf,
     pub git_branch: Option<String>,
     pub turn_mode: TurnMode,
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub theme: Theme,
     pub show_thinking: bool,
     pub expand_tools: bool,
@@ -297,6 +305,7 @@ pub struct TuiApp {
     pub workspace_files: Vec<String>,
     pub available_models: Vec<String>,
     pub plugin_commands: Vec<PluginSlashCommand>,
+    pub available_skills: Vec<DiscoveredSkill>,
     pub popup_selected: usize,
     pub attached_images: Vec<AttachedImage>,
     pub router_metrics: Vec<RouterTurnMetric>,
@@ -315,6 +324,8 @@ pub struct TuiApp {
     pub session_usage: TokenUsage,
     pub turns_completed: usize,
     pub queued_steers: usize,
+    /// Follow-up prompts queued while a turn is running; dispatched automatically after settlement.
+    pub queued_followups: Vec<String>,
 
     pub scroll_from_bottom: u16,
     pub selection: Option<TextSelection>,
@@ -338,6 +349,7 @@ impl TuiApp {
             workspace: init.workspace,
             git_branch,
             turn_mode: init.turn_mode,
+            reasoning_effort: None,
             theme,
             show_thinking: init.options.show_thinking,
             expand_tools: init.options.expand_tools,
@@ -347,6 +359,7 @@ impl TuiApp {
             workspace_files,
             available_models,
             plugin_commands: Vec::new(),
+            available_skills: Vec::new(),
             popup_selected: 0,
             attached_images: Vec::new(),
             router_metrics: Vec::new(),
@@ -366,6 +379,7 @@ impl TuiApp {
             session_usage: TokenUsage::default(),
             turns_completed: 0,
             queued_steers: 0,
+            queued_followups: Vec::new(),
             scroll_from_bottom: 0,
             selection: None,
             status_toast: None,
@@ -1310,6 +1324,14 @@ impl TuiApp {
         }
 
         match key.code {
+            KeyCode::BackTab => {
+                let next = self
+                    .reasoning_effort
+                    .map_or(ReasoningEffort::Low, ReasoningEffort::next);
+                self.reasoning_effort = Some(next);
+                self.set_toast(format!("Reasoning effort: {next}"));
+                return vec![AppAction::SetEffort(Some(next))];
+            }
             KeyCode::Esc => {
                 if self.is_working {
                     self.push_notice(NotifyLevel::Warning, "Aborting active turn…");
@@ -1317,13 +1339,28 @@ impl TuiApp {
                 }
                 self.scroll_from_bottom = 0;
             }
+            KeyCode::Enter if ctrl => {
+                return self.submit_composer_with_steer(true);
+            }
+            KeyCode::Enter if alt && self.is_working && !self.composer.is_empty() => {
+                return self.submit_composer_with_steer(true);
+            }
             KeyCode::Enter if shift || alt => {
                 self.composer.newline();
             }
             KeyCode::Enter => {
                 return self.submit_composer();
             }
-            KeyCode::Backspace => self.composer.backspace(),
+            KeyCode::Backspace => {
+                if self.composer.is_empty() && !self.queued_followups.is_empty() {
+                    if let Some(last) = self.queued_followups.pop() {
+                        self.composer.set_text(&last);
+                        self.set_toast("Popped queued prompt into composer");
+                    }
+                } else {
+                    self.composer.backspace();
+                }
+            }
             KeyCode::Delete => self.composer.delete(),
             KeyCode::Left => self.composer.move_left(),
             KeyCode::Right => self.composer.move_right(),
@@ -1932,6 +1969,28 @@ impl TuiApp {
 
     #[allow(clippy::too_many_lines)]
     fn submit_composer(&mut self) -> Vec<AppAction> {
+        self.submit_composer_with_steer(false)
+    }
+
+    /// Pops the next queued follow-up prompt (when idle) and prepares a turn submission.
+    pub fn take_next_followup_action(&mut self) -> Option<AppAction> {
+        if self.is_working || self.queued_followups.is_empty() {
+            return None;
+        }
+        let next = self.queued_followups.remove(0);
+        self.transcript.push(TranscriptEntry::User {
+            text: next.clone(),
+            images: Vec::new(),
+        });
+        self.is_working = true;
+        Some(AppAction::SubmitTurn {
+            blocks: vec![ContentBlock::Text { text: next }],
+            mode: self.turn_mode.clone(),
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn submit_composer_with_steer(&mut self, force_steer: bool) -> Vec<AppAction> {
         let raw = self.composer.text();
         let trimmed = raw.trim();
         if trimmed.is_empty() && self.attached_images.is_empty() {
@@ -1941,11 +2000,18 @@ impl TuiApp {
         self.composer.clear();
         self.scroll_from_bottom = 0;
 
-        // While a turn is running, non-command input queues as a mid-turn steer message.
+        // While a turn is running, Enter queues a follow-up prompt for after settlement,
+        // while Ctrl+Enter / Alt+Enter sends an immediate mid-turn steer.
         if self.is_working && !trimmed.starts_with('/') {
-            self.queued_steers += 1;
-            self.push_notice(NotifyLevel::Info, format!("Steer queued: {trimmed}"));
-            return vec![AppAction::Steer(trimmed.to_string())];
+            if force_steer {
+                self.queued_steers += 1;
+                self.push_notice(NotifyLevel::Info, format!("Steer sent: {trimmed}"));
+                return vec![AppAction::Steer(trimmed.to_string())];
+            }
+            self.queued_followups.push(trimmed.to_string());
+            let count = self.queued_followups.len();
+            self.set_toast(format!("Queued follow-up #{count}"));
+            return Vec::new();
         }
 
         // Inline shell escape: `!git status` runs locally without spending LLM tokens.
@@ -2108,10 +2174,109 @@ impl TuiApp {
                     Vec::new()
                 }
             },
+            "/init" => {
+                let prompt = "Inspect this repository (README, build manifests, directory layout, tests, and linters) and create or update a concise `AGENTS.md` at the workspace root documenting the project overview, key directories, build/test/lint commands, and coding conventions. Keep it practical and under 120 lines.";
+                self.transcript.push(TranscriptEntry::User {
+                    text: "/init".to_string(),
+                    images: Vec::new(),
+                });
+                self.is_working = true;
+                vec![AppAction::SubmitTurn {
+                    blocks: vec![ContentBlock::Text {
+                        text: prompt.to_string(),
+                    }],
+                    mode: self.turn_mode.clone(),
+                }]
+            }
+            "/review" => {
+                let diff_target = rest.first().copied();
+                let diff_cmd = match diff_target {
+                    Some(base) => format!("git diff {base}...HEAD"),
+                    None => "git status --short && git diff".to_string(),
+                };
+                let prompt = format!(
+                    "Run `{diff_cmd}` and provide a concise code review of the changes: highlight bugs, security issues, edge cases, or missing tests with exact file paths and line numbers."
+                );
+                self.transcript.push(TranscriptEntry::User {
+                    text: match diff_target {
+                        Some(base) => format!("/review {base}"),
+                        None => "/review".to_string(),
+                    },
+                    images: Vec::new(),
+                });
+                self.is_working = true;
+                vec![AppAction::SubmitTurn {
+                    blocks: vec![ContentBlock::Text { text: prompt }],
+                    mode: TurnMode::Ask,
+                }]
+            }
+            "/effort" => {
+                if let Some(&arg) = rest.first() {
+                    if let Ok(effort) = arg.parse::<ReasoningEffort>() {
+                        self.reasoning_effort = Some(effort);
+                        self.push_notice(
+                            NotifyLevel::Info,
+                            format!("Reasoning effort set to {effort}."),
+                        );
+                        vec![AppAction::SetEffort(Some(effort))]
+                    } else {
+                        self.push_notice(
+                            NotifyLevel::Warning,
+                            "Usage: /effort [off|low|medium|high|max] (or press Shift+Tab to cycle)",
+                        );
+                        Vec::new()
+                    }
+                } else {
+                    let next = self
+                        .reasoning_effort
+                        .map_or(ReasoningEffort::Low, ReasoningEffort::next);
+                    self.reasoning_effort = Some(next);
+                    self.push_notice(
+                        NotifyLevel::Info,
+                        format!("Reasoning effort cycled to {next}."),
+                    );
+                    vec![AppAction::SetEffort(Some(next))]
+                }
+            }
+            "/fork" => {
+                let title = (!rest.is_empty()).then(|| rest.join(" "));
+                vec![AppAction::ForkSession(title)]
+            }
+            "/export" => {
+                let path = (!rest.is_empty()).then(|| rest.join(" "));
+                vec![AppAction::ExportSession(path)]
+            }
+            "/queue" => {
+                if rest.first().copied() == Some("clear") {
+                    let cleared = self.queued_followups.len();
+                    self.queued_followups.clear();
+                    self.push_notice(
+                        NotifyLevel::Info,
+                        format!("Cleared {cleared} queued follow-up prompt(s)."),
+                    );
+                } else if self.queued_followups.is_empty() {
+                    self.push_notice(NotifyLevel::Info, "No follow-up prompts queued.");
+                } else {
+                    let mut lines = vec![format!(
+                        "Queued follow-ups ({}):",
+                        self.queued_followups.len()
+                    )];
+                    for (idx, q) in self.queued_followups.iter().enumerate() {
+                        lines.push(format!("  {}. {q}", idx + 1));
+                    }
+                    lines.push(
+                        "  (Press Backspace in empty prompt to edit last, or `/queue clear`)"
+                            .to_string(),
+                    );
+                    self.push_notice(NotifyLevel::Info, lines.join("\n"));
+                }
+                Vec::new()
+            }
             "/new" | "/clear" => {
                 self.transcript.clear();
                 self.subagents.clear();
                 self.subagent_bar_focused = false;
+                self.queued_followups.clear();
                 self.resolved_model = None;
                 self.resolved_tier = None;
                 self.context_used = 0;
@@ -2191,7 +2356,7 @@ impl TuiApp {
                 Vec::new()
             }
             other => {
-                // Check plugin-contributed slash commands (e.g. `/commit`, `/review`, `/board`).
+                // Check plugin-contributed slash commands (e.g. `/commit`, `/board`).
                 let bare = other.trim_start_matches('/');
                 if let Some(pcmd) = self
                     .plugin_commands
@@ -2209,6 +2374,24 @@ impl TuiApp {
                     return vec![AppAction::SubmitTurn {
                         blocks: vec![ContentBlock::Text { text: expanded }],
                         mode: self.turn_mode.clone(),
+                    }];
+                }
+                // Check discovered SKILL.md packs (e.g. `/aws-cdk` from `.agents/skills/` or `.claude/skills/`).
+                if let Some(skill) = self
+                    .available_skills
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(bare))
+                    .cloned()
+                {
+                    let arg_str = rest.join(" ");
+                    self.transcript.push(TranscriptEntry::User {
+                        text: format!("/{} {arg_str}", skill.name).trim().to_string(),
+                        images: Vec::new(),
+                    });
+                    self.is_working = true;
+                    return vec![AppAction::InvokeSkill {
+                        name: skill.name,
+                        args: arg_str,
                     }];
                 }
                 self.push_notice(

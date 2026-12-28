@@ -56,6 +56,7 @@ pub fn render(frame: &mut Frame<'_>, app: &TuiApp) {
     let header_height = (logo_rows + 1).min(area.height.saturating_sub(6).max(1));
     let composer_lines = app.composer.lines().len().clamp(1, 5);
     let composer_height = u16::try_from(composer_lines + 2).unwrap_or(5);
+    let queue_height = u16::from(!app.queued_followups.is_empty());
     let attachment_height = u16::from(!app.attached_images.is_empty());
     let subagent_bar_height = u16::from(!app.subagents.is_empty());
 
@@ -64,6 +65,7 @@ pub fn render(frame: &mut Frame<'_>, app: &TuiApp) {
         .constraints([
             Constraint::Length(header_height),
             Constraint::Min(3),
+            Constraint::Length(queue_height),
             Constraint::Length(attachment_height),
             Constraint::Length(composer_height),
             Constraint::Length(subagent_bar_height),
@@ -73,14 +75,17 @@ pub fn render(frame: &mut Frame<'_>, app: &TuiApp) {
 
     let target_logo_rect = render_header(frame, chunks[0], app, compact_logo, !animating);
     render_transcript(frame, chunks[1], app);
+    if queue_height > 0 {
+        render_queue_bar(frame, chunks[2], app);
+    }
     if attachment_height > 0 {
-        render_attachments_bar(frame, chunks[2], app);
+        render_attachments_bar(frame, chunks[3], app);
     }
-    render_composer(frame, chunks[3], app);
+    render_composer(frame, chunks[4], app);
     if subagent_bar_height > 0 {
-        render_subagents_bar(frame, chunks[4], app);
+        render_subagents_bar(frame, chunks[5], app);
     }
-    render_footer(frame, chunks[5], app);
+    render_footer(frame, chunks[6], app);
 
     if app.overlay.is_none()
         && !animating
@@ -91,7 +96,7 @@ pub fn render(frame: &mut Frame<'_>, app: &TuiApp) {
     {
         render_completion_popup(
             frame,
-            chunks[3],
+            chunks[4],
             &popup,
             app.popup_selected,
             &app.model,
@@ -621,6 +626,39 @@ fn append_entry_lines(lines: &mut Vec<Line<'static>>, entry: &TranscriptEntry, a
     }
 }
 
+fn render_queue_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let count = app.queued_followups.len();
+    let preview: String = app
+        .queued_followups
+        .first()
+        .map(|s| {
+            let trimmed = s.trim();
+            if trimmed.chars().count() > 54 {
+                format!("{}…", trimmed.chars().take(54).collect::<String>())
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .unwrap_or_default();
+    let spans = vec![
+        Span::styled(
+            format!(" ↳ Queued ({count}): "),
+            Style::default()
+                .fg(app.theme.brand)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(preview, app.theme.text_style()),
+        Span::styled(
+            "  (Backspace to edit · /queue clear)",
+            app.theme.muted_style(),
+        ),
+    ];
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(app.theme.base_style()),
+        area,
+    );
+}
+
 fn render_attachments_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let mut spans = vec![Span::styled(" Attachments: ", app.theme.muted_style())];
     for img in &app.attached_images {
@@ -650,9 +688,9 @@ fn render_composer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     };
 
     let title = if app.is_working {
-        " Steer running turn (Enter to queue · Esc to abort) "
+        " Working (Enter queue follow-up · Ctrl+Enter steer · Esc abort) "
     } else {
-        " Prompt (Enter to send · Shift/Alt+Enter newline · / commands · @ files · ! shell) "
+        " Prompt (Enter send · Shift+Tab effort · / commands · @ files · ! shell) "
     };
 
     let block = Block::default()
@@ -983,6 +1021,13 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             Style::default()
                 .fg(theme.brand)
                 .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if let Some(effort) = app.reasoning_effort {
+        spans.push(Span::styled(
+            format!("effort:{effort} "),
+            Style::default().fg(theme.brand),
         ));
     }
 
@@ -2505,5 +2550,94 @@ mod tests {
         let picker_screen = buffer_text(&terminal);
         assert!(picker_screen.contains("vendor20/model-alpha-20-pro"));
         assert!(picker_screen.contains("more above"));
+    }
+
+    #[test]
+    fn v02_followup_queue_effort_cycling_workflow_commands_and_skill_invocation() {
+        let mut app = sample_app(ThemeKind::Dark);
+        app.startup_tick = crate::logo::STARTUP_ANIM_TICKS;
+        app.available_skills.push(perturn_core::DiscoveredSkill {
+            name: "rust-audit".to_string(),
+            description: "Audit Rust crate safety".to_string(),
+            path: std::path::PathBuf::from("skills/rust-audit/SKILL.md"),
+        });
+
+        // 1. Shift+Tab cycles reasoning effort and displays effort badge in footer.
+        let eff_actions = app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert!(matches!(
+            eff_actions.as_slice(),
+            [crate::app::AppAction::SetEffort(Some(
+                perturn_protocol::ReasoningEffort::Low
+            ))]
+        ));
+        let backend = TestBackend::new(110, 26);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|f| render(f, &app)).expect("draw effort");
+        assert!(buffer_text(&terminal).contains("effort:low"));
+
+        // 2. While working, Enter queues follow-up (shown in queue pill), Backspace pops to edit,
+        //    and Ctrl+Enter sends an immediate mid-turn steer.
+        app.is_working = true;
+        app.composer.set_text("Run clippy after the fix");
+        let q_actions = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(q_actions.is_empty());
+        assert_eq!(app.queued_followups, vec!["Run clippy after the fix"]);
+        terminal.draw(|f| render(f, &app)).expect("draw queue bar");
+        let queue_screen = buffer_text(&terminal);
+        assert!(queue_screen.contains("Queued (1)"));
+        assert!(queue_screen.contains("Run clippy after the fix"));
+
+        // Backspace on empty composer pops queued prompt back for editing.
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(app.queued_followups.len(), 0);
+        assert_eq!(app.composer.text(), "Run clippy after the fix");
+
+        // Re-queue it, then send a separate Ctrl+Enter mid-turn steer.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.composer.set_text("Check edge case in parser");
+        let steer_actions = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        assert!(matches!(
+            steer_actions.as_slice(),
+            [crate::app::AppAction::Steer(s)] if s == "Check edge case in parser"
+        ));
+
+        // When turn settles, take_next_followup_action dispatches the queued follow-up.
+        app.is_working = false;
+        let next = app.take_next_followup_action();
+        assert!(matches!(
+            next,
+            Some(crate::app::AppAction::SubmitTurn { .. })
+        ));
+        assert_eq!(app.queued_followups.len(), 0);
+
+        // 3. Workflow commands: /fork, /export, /effort high, /init, /review, and /<skill>.
+        app.is_working = false;
+        app.composer.set_text("/fork experiment");
+        assert!(matches!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).as_slice(),
+            [crate::app::AppAction::ForkSession(Some(t))] if t == "experiment"
+        ));
+
+        app.composer.set_text("/export out.md");
+        assert!(matches!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).as_slice(),
+            [crate::app::AppAction::ExportSession(Some(p))] if p == "out.md"
+        ));
+
+        app.composer.set_text("/effort high");
+        assert!(matches!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                .as_slice(),
+            [crate::app::AppAction::SetEffort(Some(
+                perturn_protocol::ReasoningEffort::High
+            ))]
+        ));
+
+        app.composer.set_text("/rust-audit check crates");
+        assert!(matches!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).as_slice(),
+            [crate::app::AppAction::InvokeSkill { name, args }]
+                if name == "rust-audit" && args == "check crates"
+        ));
     }
 }

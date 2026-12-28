@@ -31,6 +31,28 @@ An open-source, high-performance CLI AI coding agent written in Rust for [Pertur
 - **CI, telemetry & self-update:** Streaming NDJSON (`--mode json`), `--max-turns`, `--max-budget-usd`, `--output-schema`, OTLP traces, deterministic `perturn eval`, and SHA-256 verified `perturn update`.
 - **MIT licensed:** `unsafe_code = "deny"` across all 10 crates and strict permissive license checking via `deny.toml`.
 
+## Installation
+
+### macOS & Linux
+```bash
+curl -fsSL https://raw.githubusercontent.com/Perturn/perturn-cli/main/install.sh | sh
+```
+
+### Windows (PowerShell)
+```powershell
+irm https://raw.githubusercontent.com/Perturn/perturn-cli/main/install.ps1 | iex
+```
+
+### Shell Completions & Self-Update
+```bash
+# Generate completions for bash, zsh, fish, or powershell
+perturn completions zsh > ~/.zfunc/_perturn
+
+# Check for or apply a SHA-256 verified update in place
+perturn update --check
+perturn update --apply
+```
+
 ## Quick Start
 
 ### Connect to Perturn Team / Smart Router
@@ -91,14 +113,18 @@ perturn update --check
 
 | Shortcut / Command | Action |
 | --- | --- |
-| `Enter` / `Shift+Enter` | Submit prompt / insert newline |
+| `Enter` / `Shift+Enter` | Submit prompt (or queue follow-up while working) / insert newline |
+| `Ctrl+Enter` / `Alt+Enter` | Steer an actively running turn mid-flight |
+| `Shift+Tab` / `/effort` | Cycle or set reasoning effort (`off\|low\|medium\|high\|max`) |
 | Mouse drag / `Ctrl+C` | Select text and copy to clipboard |
 | `Ctrl+V` / `Ctrl+G` | Paste clipboard image / open `$EDITOR` |
 | `Ctrl+T` / `Ctrl+O` | Toggle thinking blocks / tool diffs & images |
 | `↓` (empty prompt) + `Enter` | Focus subagents strip and inspect a subagent session |
 | `/model` / `/model <query>` | Open scrollable model picker or substring autocomplete |
+| `/init` / `/review [ref]` | Bootstrap `AGENTS.md` / review uncommitted or branch diff |
+| `/fork` / `/export [file]` | Fork current SQLite session / export transcript to Markdown |
 | `/plan` / `/mode agent\|ask\|plan\|edit` | Toggle read-only Plan Mode or switch execution mode |
-| `/mcp` / `/plugins` | Open interactive MCP Manager or Plugin Manager modal |
+| `/mcp` / `/plugins` / `/<skill>` | Manage MCP servers, plugins, or invoke any discovered `SKILL.md` |
 | `/diff` / `/rewind` | Inspect working-tree diffs or rewind to a pre-turn checkpoint |
 | `/memory` / `/tasks` / `/router` | Manage persistent memory, background tasks, or router metrics |
 | `/theme [dark\|light]` | Toggle or set color theme |

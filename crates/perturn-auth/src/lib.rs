@@ -20,7 +20,8 @@ pub use client::{
     scrub_secrets,
 };
 pub use config::{
-    ApprovalPolicy, Config, ConfigError, PermissionRules, ProviderConfig, builtin_providers,
+    ApprovalPolicy, Config, ConfigError, CustomRedactRule, LocalDlpConfig, PermissionRules,
+    ProviderConfig, builtin_providers,
 };
 pub use lock::{FileLockGuard, LockError};
 pub use paths::{PERTURN_HOME_ENV, PerturnPaths, ROUTER_HOME_ENV};

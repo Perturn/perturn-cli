@@ -20,6 +20,7 @@ use tokio::process::Command;
 
 use crate::context::{TodoItem, ToolContext, compute_file_diff};
 use crate::images::load_image_or_svg;
+use crate::lsp::collect_post_edit_diagnostics;
 use crate::truncate::{DEFAULT_MAX_OUTPUT_BYTES, bound_output};
 use crate::{Tool, ToolError, ToolOutput, ToolSpec};
 
@@ -175,13 +176,18 @@ impl Tool for WriteTool {
 
         let rel = ctx.display_rel(&abs);
         let diff = compute_file_diff(&rel, &old, content);
+        let mut text = format!(
+            "Wrote {rel} (+{} -{} lines)",
+            diff.added_lines, diff.removed_lines
+        );
+        if let Some(diags) =
+            collect_post_edit_diagnostics(&ctx.lsp, &ctx.workspace_root, std::slice::from_ref(&abs))
+                .await
+        {
+            let _ = write!(text, "\n\nLSP diagnostics:\n{diags}");
+        }
         Ok(ToolOutput {
-            content: vec![ToolResultContent::Text {
-                text: format!(
-                    "Wrote {rel} (+{} -{} lines)",
-                    diff.added_lines, diff.removed_lines
-                ),
-            }],
+            content: vec![ToolResultContent::Text { text }],
             is_error: false,
             diff: Some(diff),
             overflow_path: None,
@@ -264,15 +270,20 @@ impl Tool for EditTool {
 
         let rel = ctx.display_rel(&abs);
         let diff = compute_file_diff(&rel, &before, &after);
+        let mut text = format!(
+            "Edited {rel} ({count} replacement{}, +{} -{} lines)",
+            if count == 1 { "" } else { "s" },
+            diff.added_lines,
+            diff.removed_lines
+        );
+        if let Some(diags) =
+            collect_post_edit_diagnostics(&ctx.lsp, &ctx.workspace_root, std::slice::from_ref(&abs))
+                .await
+        {
+            let _ = write!(text, "\n\nLSP diagnostics:\n{diags}");
+        }
         Ok(ToolOutput {
-            content: vec![ToolResultContent::Text {
-                text: format!(
-                    "Edited {rel} ({count} replacement{}, +{} -{} lines)",
-                    if count == 1 { "" } else { "s" },
-                    diff.added_lines,
-                    diff.removed_lines
-                ),
-            }],
+            content: vec![ToolResultContent::Text { text }],
             is_error: false,
             diff: Some(diff),
             overflow_path: None,

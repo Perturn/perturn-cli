@@ -35,6 +35,67 @@ impl WireProtocol {
     }
 }
 
+/// First-class reasoning / extended thinking effort level carried across providers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReasoningEffort {
+    Off,
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+/// Error returned when parsing a [`ReasoningEffort`] from a string fails.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid reasoning effort '{0}' (expected one of: off, low, medium, high, max)")]
+pub struct ParseReasoningEffortError(pub String);
+
+impl ReasoningEffort {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Low,
+            Self::Low => Self::Medium,
+            Self::Medium => Self::High,
+            Self::High => Self::Max,
+            Self::Max => Self::Off,
+        }
+    }
+}
+
+impl std::fmt::Display for ReasoningEffort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ReasoningEffort {
+    type Err = ParseReasoningEffortError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Ok(Self::Off),
+            "low" => Ok(Self::Low),
+            "medium" | "med" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "max" => Ok(Self::Max),
+            _ => Err(ParseReasoningEffortError(s.to_string())),
+        }
+    }
+}
+
 /// First-class turn mode carried directly in turn requests (no string-prefix hacks).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -405,5 +466,54 @@ mod tests {
         let json = serde_json::to_string(&event).expect("serialize event");
         let parsed: AgentEvent = serde_json::from_str(&json).expect("deserialize event");
         assert_eq!(parsed, event);
+    }
+
+    #[test]
+    fn reasoning_effort_parsing_display_serde_and_cycling() {
+        let cases = [
+            ("off", ReasoningEffort::Off),
+            ("OFF", ReasoningEffort::Off),
+            ("none", ReasoningEffort::Off),
+            ("None", ReasoningEffort::Off),
+            ("low", ReasoningEffort::Low),
+            ("Low", ReasoningEffort::Low),
+            ("medium", ReasoningEffort::Medium),
+            ("med", ReasoningEffort::Medium),
+            ("MED", ReasoningEffort::Medium),
+            ("high", ReasoningEffort::High),
+            ("HIGH", ReasoningEffort::High),
+            ("max", ReasoningEffort::Max),
+            (" Max ", ReasoningEffort::Max),
+        ];
+        for (input, expected) in cases {
+            let parsed: ReasoningEffort = input.parse().expect("parse valid effort");
+            assert_eq!(parsed, expected);
+        }
+
+        assert!("ultra".parse::<ReasoningEffort>().is_err());
+        assert!("".parse::<ReasoningEffort>().is_err());
+
+        let ordered = [
+            (ReasoningEffort::Off, "off"),
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::Medium, "medium"),
+            (ReasoningEffort::High, "high"),
+            (ReasoningEffort::Max, "max"),
+        ];
+        for (effort, expected_str) in ordered {
+            assert_eq!(effort.as_str(), expected_str);
+            assert_eq!(effort.to_string(), expected_str);
+            let json = serde_json::to_string(&effort).expect("serialize effort");
+            assert_eq!(json, format!("\"{expected_str}\""));
+            let roundtrip: ReasoningEffort =
+                serde_json::from_str(&json).expect("deserialize effort");
+            assert_eq!(roundtrip, effort);
+        }
+
+        assert_eq!(ReasoningEffort::Off.next(), ReasoningEffort::Low);
+        assert_eq!(ReasoningEffort::Low.next(), ReasoningEffort::Medium);
+        assert_eq!(ReasoningEffort::Medium.next(), ReasoningEffort::High);
+        assert_eq!(ReasoningEffort::High.next(), ReasoningEffort::Max);
+        assert_eq!(ReasoningEffort::Max.next(), ReasoningEffort::Off);
     }
 }

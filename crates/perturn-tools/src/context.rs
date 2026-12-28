@@ -12,6 +12,7 @@ use similar::TextDiff;
 use tokio_util::sync::CancellationToken;
 
 use crate::ToolError;
+use crate::lsp::LspManager;
 
 /// Maximum unified diff size attached directly to tool results / approval cards.
 const MAX_DIFF_BYTES: usize = 16 * 1024;
@@ -38,6 +39,7 @@ pub struct ToolContext {
     pub read_tracker: Arc<Mutex<HashSet<PathBuf>>>,
     pub todos: Arc<Mutex<Vec<TodoItem>>>,
     pub ui_handler: Option<Arc<dyn UiPromptHandler>>,
+    pub lsp: Arc<LspManager>,
     pub cancel: CancellationToken,
 }
 
@@ -50,6 +52,7 @@ impl ToolContext {
             read_tracker: Arc::new(Mutex::new(HashSet::new())),
             todos: Arc::new(Mutex::new(Vec::new())),
             ui_handler: None,
+            lsp: Arc::new(LspManager::new()),
             cancel: CancellationToken::new(),
         }
     }

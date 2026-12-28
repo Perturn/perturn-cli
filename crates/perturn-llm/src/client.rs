@@ -610,6 +610,7 @@ mod tests {
             messages: vec![Message::user_text("hi")],
             tools: vec![],
             max_tokens: None,
+            reasoning_effort: None,
             extra_headers: BTreeMap::new(),
         };
         let events = collect_events(client.stream(&req).await.expect("stream")).await;
@@ -654,6 +655,7 @@ mod tests {
             messages: vec![Message::user_text("hi")],
             tools: vec![],
             max_tokens: Some(1024),
+            reasoning_effort: None,
             extra_headers: BTreeMap::new(),
         };
         let events = collect_events(client.stream(&req).await.expect("stream")).await;
@@ -695,6 +697,7 @@ mod tests {
             messages: vec![Message::user_text("hi")],
             tools: vec![],
             max_tokens: None,
+            reasoning_effort: None,
             extra_headers: BTreeMap::new(),
         };
         let events = collect_events(client.stream(&req).await.expect("stream")).await;
@@ -733,6 +736,7 @@ mod tests {
             messages: vec![Message::user_text("hi")],
             tools: vec![],
             max_tokens: None,
+            reasoning_effort: None,
             extra_headers: BTreeMap::new(),
         };
         let events = collect_events(client.stream(&req).await.expect("stream")).await;
@@ -766,6 +770,7 @@ mod tests {
             messages: vec![],
             tools: vec![],
             max_tokens: None,
+            reasoning_effort: None,
             extra_headers: BTreeMap::new(),
         };
         let err = client.stream(&req).await.expect_err("must block");

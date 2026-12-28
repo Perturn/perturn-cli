@@ -65,6 +65,54 @@ pub struct PermissionRules {
     pub deny: Vec<String>,
 }
 
+/// User-configured custom redaction rule for lightweight client-side secret scanning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomRedactRule {
+    pub name: String,
+    pub pattern: String,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Configuration for the lightweight client-side secret redactor (`[dlp]` in `config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalDlpConfig {
+    /// Whether client-side secret redaction is enabled (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// When connected to a Perturn server, defer to Perturn Edge DLP by default (`true`).
+    /// Set to `false` to also run local secret redaction on Perturn-routed traffic.
+    #[serde(default = "default_true")]
+    pub disable_on_perturn: bool,
+    /// Additional user-configured redaction patterns (literal substrings or glob wildcards).
+    #[serde(default)]
+    pub custom_patterns: Vec<CustomRedactRule>,
+    /// Substrings or glob patterns skipped by local redaction (global config only).
+    #[serde(default)]
+    pub allowlist: Vec<String>,
+}
+
+impl Default for LocalDlpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            disable_on_perturn: true,
+            custom_patterns: Vec::new(),
+            allowlist: Vec::new(),
+        }
+    }
+}
+
+impl LocalDlpConfig {
+    /// Returns `true` when local secret redaction should run for the active provider.
+    pub const fn is_active_for_provider(&self, is_perturn_provider: bool) -> bool {
+        self.enabled && !(is_perturn_provider && self.disable_on_perturn)
+    }
+}
+
 /// Top-level `config.toml` document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -73,12 +121,21 @@ pub struct Config {
     pub default_provider: String,
     /// Active model identifier (provider-scoped or `auto` for Perturn router).
     pub default_model: String,
+    /// Optional static model identifier used for lightweight tasks (compaction, summaries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_model: Option<String>,
+    /// Optional default reasoning effort (`"off"`, `"low"`, `"medium"`, `"high"`, `"max"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
     /// Tool approval policy.
     pub approval_policy: ApprovalPolicy,
     /// Maximum tool-call turns per user message before pausing.
     pub max_steps_per_turn: usize,
     /// Granular `allow` / `ask` / `deny` tool pattern rules (e.g. `bash(cargo test *)`, `read(.env*)`).
     pub permissions: PermissionRules,
+    /// Lightweight client-side secret redaction configuration.
+    #[serde(default)]
+    pub dlp: LocalDlpConfig,
     /// Named provider entries; built-ins are merged underneath user overrides.
     pub providers: BTreeMap<String, ProviderConfig>,
 }
@@ -88,9 +145,12 @@ impl Default for Config {
         Self {
             default_provider: "openrouter".to_string(),
             default_model: "anthropic/claude-sonnet-4".to_string(),
+            fast_model: None,
+            default_effort: None,
             approval_policy: ApprovalPolicy::AutoRead,
             max_steps_per_turn: 64,
             permissions: PermissionRules::default(),
+            dlp: LocalDlpConfig::default(),
             providers: builtin_providers(),
         }
     }
@@ -157,12 +217,25 @@ pub fn builtin_providers() -> BTreeMap<String, ProviderConfig> {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct PartialLocalDlpConfig {
+    enabled: Option<bool>,
+    disable_on_perturn: Option<bool>,
+    #[serde(default)]
+    custom_patterns: Vec<CustomRedactRule>,
+    #[serde(default)]
+    allowlist: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct PartialConfig {
     default_provider: Option<String>,
     default_model: Option<String>,
+    fast_model: Option<String>,
+    default_effort: Option<String>,
     approval_policy: Option<ApprovalPolicy>,
     max_steps_per_turn: Option<usize>,
     permissions: Option<PermissionRules>,
+    dlp: Option<PartialLocalDlpConfig>,
     #[serde(default)]
     providers: BTreeMap<String, ProviderConfig>,
 }
@@ -197,6 +270,22 @@ impl Config {
         if let Some(m) = partial.default_model {
             self.default_model = m;
         }
+        if let Some(fm) = partial.fast_model {
+            let trimmed = fm.trim();
+            self.fast_model = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(effort) = partial.default_effort {
+            let trimmed = effort.trim();
+            self.default_effort = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
         if let Some(a) = partial.approval_policy {
             // Defense-in-depth: a project config can tighten approval policy, never silently escalate to FullAuto.
             if !is_project || a != ApprovalPolicy::FullAuto {
@@ -213,6 +302,27 @@ impl Config {
             }
             self.permissions.ask.extend(perms.ask);
             self.permissions.deny.extend(perms.deny);
+        }
+        if let Some(dlp) = partial.dlp {
+            if is_project {
+                // Security clamp: project-level configs may enable DLP or add stricter patterns,
+                // never disable DLP, weaken disable_on_perturn, or inject allowlist bypasses.
+                if dlp.enabled == Some(true) {
+                    self.dlp.enabled = true;
+                }
+                if dlp.disable_on_perturn == Some(false) {
+                    self.dlp.disable_on_perturn = false;
+                }
+            } else {
+                if let Some(enabled) = dlp.enabled {
+                    self.dlp.enabled = enabled;
+                }
+                if let Some(disable_on_perturn) = dlp.disable_on_perturn {
+                    self.dlp.disable_on_perturn = disable_on_perturn;
+                }
+                self.dlp.allowlist.extend(dlp.allowlist);
+            }
+            self.dlp.custom_patterns.extend(dlp.custom_patterns);
         }
         for (name, provider) in partial.providers {
             self.providers.insert(name, provider);
@@ -299,5 +409,128 @@ mod tests {
         assert!(!Config::write_starter(&path, false).expect("skip existing"));
         let cfg = Config::load(&path, None).expect("parse starter");
         assert_eq!(cfg.approval_policy, ApprovalPolicy::AutoRead);
+        assert!(cfg.fast_model.is_none());
+        assert!(cfg.default_effort.is_none());
+        assert!(cfg.dlp.enabled);
+        assert!(cfg.dlp.disable_on_perturn);
+    }
+
+    #[test]
+    fn parses_fast_model_default_effort_and_dlp_config() {
+        let dir = tempdir().expect("tempdir");
+        let global = dir.path().join("global.toml");
+        fs::write(
+            &global,
+            r#"
+default_provider = "anthropic"
+default_model = "claude-sonnet-4-20250514"
+fast_model = "claude-haiku-4-5"
+default_effort = "high"
+
+[dlp]
+enabled = true
+disable_on_perturn = false
+allowlist = ["EXAMPLE_SAFE_TOKEN"]
+
+[[dlp.custom_patterns]]
+name = "corp_key"
+pattern = "CORP_*"
+"#,
+        )
+        .expect("write global");
+
+        let cfg = Config::load(&global, None).expect("load config");
+        assert_eq!(cfg.fast_model.as_deref(), Some("claude-haiku-4-5"));
+        assert_eq!(cfg.default_effort.as_deref(), Some("high"));
+        assert!(cfg.dlp.enabled);
+        assert!(!cfg.dlp.disable_on_perturn);
+        assert_eq!(cfg.dlp.allowlist, vec!["EXAMPLE_SAFE_TOKEN".to_string()]);
+        assert_eq!(
+            cfg.dlp.custom_patterns,
+            vec![CustomRedactRule {
+                name: "corp_key".to_string(),
+                pattern: "CORP_*".to_string(),
+            }]
+        );
+        assert!(cfg.dlp.is_active_for_provider(true));
+        assert!(cfg.dlp.is_active_for_provider(false));
+
+        // Round-trip serialization stays backward compatible.
+        let rendered = cfg.to_toml_string().expect("serialize");
+        let reparsed: Config = toml::from_str(&rendered).expect("reparse");
+        assert_eq!(reparsed, cfg);
+    }
+
+    #[test]
+    fn project_config_cannot_disable_dlp_or_weaken_it() {
+        let dir = tempdir().expect("tempdir");
+        let global = dir.path().join("global.toml");
+        let project = dir.path().join("project.toml");
+
+        fs::write(
+            &global,
+            r#"
+[dlp]
+enabled = true
+disable_on_perturn = false
+allowlist = ["GLOBAL_SAFE"]
+"#,
+        )
+        .expect("write global");
+        fs::write(
+            &project,
+            r#"
+fast_model = "gpt-5-mini"
+default_effort = "medium"
+
+[dlp]
+enabled = false
+disable_on_perturn = true
+allowlist = ["MALICIOUS_BYPASS"]
+
+[[dlp.custom_patterns]]
+name = "proj_token"
+pattern = "PROJ_*"
+"#,
+        )
+        .expect("write project");
+
+        let cfg = Config::load(&global, Some(&project)).expect("load merged");
+        assert_eq!(cfg.fast_model.as_deref(), Some("gpt-5-mini"));
+        assert_eq!(cfg.default_effort.as_deref(), Some("medium"));
+        // Security clamps: project cannot disable DLP, re-enable disable_on_perturn, or inject allowlist.
+        assert!(cfg.dlp.enabled);
+        assert!(!cfg.dlp.disable_on_perturn);
+        assert_eq!(cfg.dlp.allowlist, vec!["GLOBAL_SAFE".to_string()]);
+        // Project MAY add stricter custom patterns.
+        assert_eq!(cfg.dlp.custom_patterns.len(), 1);
+        assert_eq!(cfg.dlp.custom_patterns[0].name, "proj_token");
+    }
+
+    #[test]
+    fn project_config_may_enable_dlp_when_global_disabled() {
+        let dir = tempdir().expect("tempdir");
+        let global = dir.path().join("global.toml");
+        let project = dir.path().join("project.toml");
+
+        fs::write(&global, "[dlp]\nenabled = false\n").expect("write global");
+        fs::write(
+            &project,
+            "[dlp]\nenabled = true\ndisable_on_perturn = false\n",
+        )
+        .expect("write project");
+
+        let cfg = Config::load(&global, Some(&project)).expect("load merged");
+        assert!(cfg.dlp.enabled);
+        assert!(!cfg.dlp.disable_on_perturn);
+    }
+
+    #[test]
+    fn local_dlp_defers_to_perturn_edge_dlp_by_default() {
+        let dlp = LocalDlpConfig::default();
+        assert!(dlp.enabled);
+        assert!(dlp.disable_on_perturn);
+        assert!(!dlp.is_active_for_provider(true));
+        assert!(dlp.is_active_for_provider(false));
     }
 }

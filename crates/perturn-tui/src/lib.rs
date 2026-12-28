@@ -133,8 +133,17 @@ enum WorkerCommand {
         cancel: CancellationToken,
     },
     SwitchModel(String),
+    SetEffort(Option<perturn_protocol::ReasoningEffort>),
     RefreshModels,
     NewSession,
+    ForkSession(Option<String>),
+    ExportSession(Option<String>),
+    InvokeSkill {
+        name: String,
+        args: String,
+        mode: TurnMode,
+        cancel: CancellationToken,
+    },
     SwitchSession(Uuid),
     Compact {
         cancel: CancellationToken,
@@ -252,6 +261,8 @@ pub async fn run_tui(
         options,
         initial_messages: session.messages().to_vec(),
     });
+    app.reasoning_effort = session.reasoning_effort();
+    app.available_skills.clone_from(&session.rules().skills);
     if let Ok(guard) = plugins.lock() {
         app.plugin_commands = guard.commands();
     }
@@ -276,6 +287,9 @@ pub async fn run_tui(
                 WorkerCommand::SwitchModel(model) => {
                     session.set_model(model);
                 }
+                WorkerCommand::SetEffort(effort) => {
+                    session.set_reasoning_effort(effort);
+                }
                 WorkerCommand::RefreshModels => {
                     let models = session.list_models().await;
                     let _ = worker_notice_tx.send(WorkerNotice::ModelsLoaded(models));
@@ -290,6 +304,86 @@ pub async fn run_tui(
                     }
                     Err(e) => {
                         let _ = worker_notice_tx.send(WorkerNotice::Error(e.to_string()));
+                    }
+                },
+                WorkerCommand::ForkSession(title) => {
+                    match session.fork_current_session(title.as_deref()) {
+                        Ok(forked) => {
+                            let _ = worker_notice_tx.send(WorkerNotice::SessionChanged {
+                                session_id: forked.id,
+                                messages: session.messages().to_vec(),
+                                note: format!(
+                                    "✓ Forked session to #{} ({}).",
+                                    &forked.id.to_string()[..8],
+                                    forked.title
+                                ),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = worker_notice_tx
+                                .send(WorkerNotice::Error(format!("Fork failed: {e}")));
+                        }
+                    }
+                }
+                WorkerCommand::ExportSession(path_arg) => {
+                    let md = session.export_markdown();
+                    let short_id = &session.session_id().to_string()[..8];
+                    let target = path_arg.map_or_else(
+                        || {
+                            session
+                                .workspace()
+                                .join(format!("perturn-session-{short_id}.md"))
+                        },
+                        |raw| {
+                            let p = std::path::PathBuf::from(&raw);
+                            if p.is_absolute() {
+                                p
+                            } else {
+                                session.workspace().join(p)
+                            }
+                        },
+                    );
+                    match std::fs::write(&target, md) {
+                        Ok(()) => {
+                            let _ = worker_notice_tx.send(WorkerNotice::InfoMessage(format!(
+                                "✓ Exported session transcript to {}",
+                                target.display()
+                            )));
+                        }
+                        Err(e) => {
+                            let _ = worker_notice_tx
+                                .send(WorkerNotice::Error(format!("Export failed: {e}")));
+                        }
+                    }
+                }
+                WorkerCommand::InvokeSkill {
+                    name,
+                    args,
+                    mode,
+                    cancel,
+                } => match session.rules().load_skill_body(&name) {
+                    Ok(body) => {
+                        let prompt = if args.trim().is_empty() {
+                            format!("Follow this skill (`{name}`):\n\n{body}")
+                        } else {
+                            format!(
+                                "Follow this skill (`{name}`):\n\n{body}\n\nUser request: {args}"
+                            )
+                        };
+                        let _ = session
+                            .run_turn_with_blocks(
+                                vec![ContentBlock::Text { text: prompt }],
+                                mode,
+                                cancel,
+                                &ev_tx,
+                            )
+                            .await;
+                    }
+                    Err(e) => {
+                        let _ = ev_tx.send(AgentEvent::Error {
+                            message: format!("Failed to load skill '{name}': {e}"),
+                            retryable: false,
+                        });
                     }
                 },
                 WorkerCommand::SwitchSession(id) => match session.switch_session(id) {
@@ -388,13 +482,29 @@ pub async fn run_tui(
                 app.tick_animation();
             }
             Some(ev) = ev_rx.recv() => {
+                let settled_cleanly = matches!(ev, AgentEvent::TurnSettled { aborted: false, .. });
                 if matches!(ev, AgentEvent::TurnSettled { .. } | AgentEvent::Error { .. }) {
                     active_cancel = None;
-                    if matches!(ev, AgentEvent::TurnSettled { aborted: false, .. }) {
+                    if settled_cleanly {
                         paste_image::send_terminal_notification("Perturn", "Turn finished");
                     }
                 }
                 app.apply_agent_event(ev);
+                if settled_cleanly && let Some(next_action) = app.take_next_followup_action() {
+                    dispatch_action(
+                        next_action,
+                        &app.turn_mode,
+                        &cmd_tx,
+                        &steer_handle,
+                        &mut active_cancel,
+                        &store,
+                        &mcp,
+                        &plugins,
+                        &bg_tasks,
+                        &workspace,
+                        &notice_tx,
+                    );
+                }
             }
             Some(prompt) = ui_rx.recv() => {
                 if let UiRequest::Approval { ref title, .. } = prompt.request {
@@ -699,11 +809,30 @@ fn dispatch_action(
         AppAction::SwitchModel(model) => {
             let _ = cmd_tx.send(WorkerCommand::SwitchModel(model));
         }
+        AppAction::SetEffort(effort) => {
+            let _ = cmd_tx.send(WorkerCommand::SetEffort(effort));
+        }
         AppAction::RefreshModels => {
             let _ = cmd_tx.send(WorkerCommand::RefreshModels);
         }
         AppAction::NewSession => {
             let _ = cmd_tx.send(WorkerCommand::NewSession);
+        }
+        AppAction::ForkSession(title) => {
+            let _ = cmd_tx.send(WorkerCommand::ForkSession(title));
+        }
+        AppAction::ExportSession(path) => {
+            let _ = cmd_tx.send(WorkerCommand::ExportSession(path));
+        }
+        AppAction::InvokeSkill { name, args } => {
+            let cancel = CancellationToken::new();
+            *active_cancel = Some(cancel.clone());
+            let _ = cmd_tx.send(WorkerCommand::InvokeSkill {
+                name,
+                args,
+                mode: turn_mode.clone(),
+                cancel,
+            });
         }
         AppAction::RequestResumeList => {
             let sessions = store.list_sessions(None, 15).unwrap_or_default();
