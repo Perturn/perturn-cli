@@ -122,6 +122,14 @@ struct Cli {
     #[arg(long, global = true)]
     cwd: Option<PathBuf>,
 
+    /// Comma-separated allowlist of built-in tool names to expose (e.g. `web_search,web_fetch`).
+    #[arg(long = "tools", global = true)]
+    tools: Option<String>,
+
+    /// Disable MCP servers and RPC plugins for this session.
+    #[arg(long = "no-mcp", global = true)]
+    no_mcp: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -587,6 +595,8 @@ async fn main() -> Result<()> {
                 max_turns: cli.max_turns,
                 max_budget_usd: cli.max_budget_usd,
                 output_schema: cli.output_schema,
+                allowed_tools: parse_tools_allowlist(cli.tools.as_deref()),
+                no_mcp: cli.no_mcp,
             })
             .await
         }
@@ -659,6 +669,8 @@ async fn main() -> Result<()> {
                     max_turns: cli.max_turns,
                     max_budget_usd: cli.max_budget_usd,
                     output_schema: cli.output_schema,
+                    allowed_tools: parse_tools_allowlist(cli.tools.as_deref()),
+                    no_mcp: cli.no_mcp,
                 })
                 .await
             } else {
@@ -702,10 +714,22 @@ async fn main() -> Result<()> {
                 max_turns: cli.max_turns,
                 max_budget_usd: cli.max_budget_usd,
                 output_schema: cli.output_schema,
+                allowed_tools: parse_tools_allowlist(cli.tools.as_deref()),
+                no_mcp: cli.no_mcp,
             })
             .await
         }
     }
+}
+
+fn parse_tools_allowlist(raw: Option<&str>) -> Option<Vec<String>> {
+    let raw = raw?;
+    let list: Vec<String> = raw
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    Some(list)
 }
 
 fn validate_launch_flags(max_turns: Option<usize>, max_budget_usd: Option<f64>) -> Result<()> {
