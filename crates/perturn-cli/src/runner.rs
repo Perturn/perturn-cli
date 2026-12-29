@@ -60,6 +60,8 @@ pub struct LaunchParams {
     pub max_turns: Option<usize>,
     pub max_budget_usd: Option<f64>,
     pub output_schema: Option<PathBuf>,
+    pub allowed_tools: Option<Vec<String>>,
+    pub no_mcp: bool,
 }
 
 struct ResolvedProvider {
@@ -515,19 +517,32 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
         Arc::new(HttpLlmClient::new(http, resolved.endpoint, resolved.policy));
     let tools = Arc::new(ToolRegistry::with_builtins());
     let bg_tasks = Arc::new(BackgroundTaskManager::new());
-    tools.register_background_tasks(Arc::clone(&bg_tasks));
+    let bg_allowed = params.allowed_tools.as_ref().is_none_or(|allow| {
+        allow
+            .iter()
+            .any(|t| matches!(t.as_str(), "run_background" | "task_output" | "task_stop"))
+    });
+    if bg_allowed {
+        tools.register_background_tasks(Arc::clone(&bg_tasks));
+    }
 
     // Load plugins (native plugin.toml + Claude Code compat) gated by WorkspaceTrustStore & SHA-256 pins.
     let mut plugin_mgr = PluginManager::load(params.paths.home_dir.clone(), effective_cwd.clone());
-    let (rpc_plugin_tools, plugin_errs) = plugin_mgr.start_rpc_plugins().await;
-    for tool in rpc_plugin_tools {
-        tools.register(tool);
-    }
-    for err in &plugin_errs {
-        tracing::warn!(%err, "plugin startup warning");
-    }
-    let plugin_hooks = plugin_mgr.hooks();
-    let plugin_prompt_extra = {
+    let plugin_hooks = if params.no_mcp {
+        Vec::new()
+    } else {
+        let (rpc_plugin_tools, plugin_errs) = plugin_mgr.start_rpc_plugins().await;
+        for tool in rpc_plugin_tools {
+            tools.register(tool);
+        }
+        for err in &plugin_errs {
+            tracing::warn!(%err, "plugin startup warning");
+        }
+        plugin_mgr.hooks()
+    };
+    let plugin_prompt_extra = if params.no_mcp {
+        None
+    } else {
         let s = plugin_mgr.prompt_rules_section();
         (!s.trim().is_empty()).then_some(s)
     };
@@ -540,16 +555,21 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
         &effective_cwd,
         Arc::clone(&tools),
     ));
-    let mcp_report = mcp.reload_all().await;
-    for drifted in &mcp_report.drifted_tools {
-        tracing::warn!(tool = %drifted, "skipped MCP tool with drifted SHA-256 pin");
+    if !params.no_mcp {
+        let mcp_report = mcp.reload_all().await;
+        for drifted in &mcp_report.drifted_tools {
+            tracing::warn!(tool = %drifted, "skipped MCP tool with drifted SHA-256 pin");
+        }
     }
 
     let store = Arc::new(SqliteSessionStore::open(&params.paths.sessions_db())?);
 
     let is_rpc = params.mode == RunMode::Rpc;
     let is_acp = params.mode == RunMode::Acp;
-    let headless = params.prompt.is_some() || matches!(params.mode, RunMode::Print | RunMode::Json);
+    let chat_mode = env::var("PERTURN_CHAT").is_ok_and(|v| !v.trim().is_empty());
+    let automation_mode = env::var("PERTURN_AUTOMATION").is_ok_and(|v| !v.trim().is_empty());
+    let headless =
+        params.prompt.is_some() || matches!(params.mode, RunMode::Print | RunMode::Json) || automation_mode;
     let use_tui = !headless
         && !is_rpc
         && !is_acp
@@ -586,6 +606,12 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
 
     let max_steps = params.max_turns.unwrap_or(params.config.max_steps_per_turn);
 
+    let enable_subagents = params.allowed_tools.as_ref().is_none_or(|allow| {
+        allow
+            .iter()
+            .any(|t| matches!(t.as_str(), "task" | "tasks" | "batch"))
+    });
+
     let mut session = AgentSession::open(
         SessionOptions {
             workspace: effective_cwd,
@@ -599,7 +625,7 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
             system_prompt_extra: schema_note,
             ui_handler,
             session_id: params.resume_session,
-            enable_subagents: true,
+            enable_subagents,
             auto_compact_threshold_pct: DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
             subagent_meta: None,
         },
@@ -607,6 +633,12 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
         tools,
         Arc::clone(&store),
     )?;
+    if let Some(ref allowlist) = params.allowed_tools {
+        session.restrict_tools(allowlist);
+    }
+    if chat_mode {
+        session.set_chat_mode(true);
+    }
     for hook in plugin_hooks {
         session.hooks().register(hook);
     }

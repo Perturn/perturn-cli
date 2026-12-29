@@ -118,15 +118,29 @@ pub fn perturn_router_headers_full(
     headless: bool,
     subagent: Option<&SubagentHeaderMeta>,
 ) -> BTreeMap<String, String> {
+    perturn_router_headers_with_chat(session_id, workspace, headless, subagent, false)
+}
+
+/// Builds the Perturn router headers, omitting `X-Agentdox-Scope` and `X-Agentdox-Origin`
+/// in Chat sessions (`chat = true`) so Chat never attaches to a project's memory or scope.
+pub fn perturn_router_headers_with_chat(
+    session_id: &str,
+    workspace: &Path,
+    headless: bool,
+    subagent: Option<&SubagentHeaderMeta>,
+    chat: bool,
+) -> BTreeMap<String, String> {
     let mut headers = BTreeMap::new();
     if !session_id.is_empty() {
         headers.insert("X-Omp-Session".to_string(), session_id.to_string());
     }
-    if let Some(scope) = derive_agentdox_scope(workspace) {
-        headers.insert("X-Agentdox-Scope".to_string(), scope);
-    }
-    if let Some(origin) = derive_workspace_origin(workspace) {
-        headers.insert("X-Agentdox-Origin".to_string(), origin);
+    if !chat {
+        if let Some(scope) = derive_agentdox_scope(workspace) {
+            headers.insert("X-Agentdox-Scope".to_string(), scope);
+        }
+        if let Some(origin) = derive_workspace_origin(workspace) {
+            headers.insert("X-Agentdox-Origin".to_string(), origin);
+        }
     }
     if headless {
         headers.insert("X-Omp-Client-Ui".to_string(), "none".to_string());
@@ -168,5 +182,19 @@ mod tests {
             derive_agentdox_scope(Path::new("/work/My Project")).as_deref(),
             Some("my-project")
         );
+    }
+
+    #[test]
+    fn chat_mode_omits_scope_and_origin_headers() {
+        let headers = perturn_router_headers_with_chat(
+            "sess-1",
+            Path::new("/Users/me/.perturn/chat"),
+            false,
+            None,
+            true,
+        );
+        assert_eq!(headers.get("X-Omp-Session").map(String::as_str), Some("sess-1"));
+        assert!(!headers.contains_key("X-Agentdox-Scope"));
+        assert!(!headers.contains_key("X-Agentdox-Origin"));
     }
 }

@@ -28,7 +28,7 @@ use crate::checkpoint::{CheckpointManager, CheckpointRecord, RewindReport};
 use crate::context::{
     compute_context_budget, estimate_context_window, estimate_messages_bytes, should_auto_compact,
 };
-use crate::headers::{SubagentHeaderMeta, perturn_router_headers_full};
+use crate::headers::{SubagentHeaderMeta, perturn_router_headers_with_chat};
 use crate::hooks::HookRegistry;
 use crate::memory::{MemoryForgetTool, MemorySaveTool, MemoryStore};
 use crate::permissions::{
@@ -85,6 +85,7 @@ pub struct AgentSession {
     reasoning_effort: Option<ReasoningEffort>,
     fast_model: Option<String>,
     redactor: SecretRedactor,
+    chat_mode: bool,
 }
 
 impl AgentSession {
@@ -209,7 +210,27 @@ impl AgentSession {
             reasoning_effort: None,
             fast_model: None,
             redactor,
+            chat_mode: false,
         })
+    }
+
+    /// Enables or disables Chat mode (non-project conversation: no workspace coding prompt,
+    /// no workspace rules/memory injection, and no `X-Agentdox-Scope`/`X-Agentdox-Origin` headers).
+    pub fn set_chat_mode(&mut self, enabled: bool) {
+        self.chat_mode = enabled;
+    }
+
+    /// Restricts the active tool registry to the named allowlist (dropping any built-ins,
+    /// subagent tools, batch tools, skills, or memory tools not in `allowlist`).
+    pub fn restrict_tools(&mut self, allowlist: &[String]) {
+        self.tools
+            .retain(|name| allowlist.iter().any(|allowed| allowed == name));
+        if !allowlist.iter().any(|a| a == "task" || a == "tasks") {
+            self.subagents = None;
+        }
+        if !allowlist.iter().any(|a| a == "batch") {
+            self.batch_runtime = None;
+        }
     }
 
     pub const fn session_id(&self) -> Uuid {
@@ -679,11 +700,12 @@ impl AgentSession {
         }
 
         let extra_headers = if self.opts.provider.eq_ignore_ascii_case("perturn") {
-            perturn_router_headers_full(
+            perturn_router_headers_with_chat(
                 &self.session_id.to_string(),
                 &self.opts.workspace,
                 self.opts.headless,
                 self.opts.subagent_meta.as_ref(),
+                self.chat_mode,
             )
         } else {
             BTreeMap::new()
@@ -1072,11 +1094,12 @@ impl AgentSession {
         let tools = self.tool_declarations_for_mode(mode);
 
         let extra_headers = if self.opts.provider.eq_ignore_ascii_case("perturn") {
-            perturn_router_headers_full(
+            perturn_router_headers_with_chat(
                 &self.session_id.to_string(),
                 &self.opts.workspace,
                 self.opts.headless,
                 self.opts.subagent_meta.as_ref(),
+                self.chat_mode,
             )
         } else {
             BTreeMap::new()
@@ -1096,6 +1119,20 @@ impl AgentSession {
     }
 
     fn build_base_system_prompt(&self, mode: &TurnMode) -> String {
+        if self.chat_mode {
+            let mut prompt = String::from(
+                "You are Perturn, a helpful AI assistant. \
+                 This is a Chat, not a project: you have no access to the member's files, folders, or shell commands, only the tools listed in your tool definitions. \
+                 When asked to write or change code, write it in your reply for them to copy, and say that a project session can make the change in their files itself.",
+            );
+            if let Some(extra) = &self.opts.system_prompt_extra
+                && !extra.trim().is_empty()
+            {
+                prompt.push_str("\n\n");
+                prompt.push_str(extra);
+            }
+            return prompt;
+        }
         let mut prompt = format!(
             "You are Perturn, an expert AI coding agent operating in workspace: {}.\n\
              Always inspect files with `read`, `grep`, or `glob` before editing. \
@@ -1133,17 +1170,19 @@ impl AgentSession {
 
     fn build_system_prompt(&self, mode: &TurnMode) -> String {
         let mut prompt = self.build_base_system_prompt(mode);
-        prompt.push_str(&self.rules.render_prompt_section());
-        let mem_idx = self.memory.render_prompt_index();
-        if !mem_idx.is_empty() {
-            prompt.push_str("\n\n");
-            prompt.push_str(&mem_idx);
-        }
-        if let Some(plugin_extra) = &self.plugin_prompt_extra
-            && !plugin_extra.trim().is_empty()
-        {
-            prompt.push_str("\n\n");
-            prompt.push_str(plugin_extra);
+        if !self.chat_mode {
+            prompt.push_str(&self.rules.render_prompt_section());
+            let mem_idx = self.memory.render_prompt_index();
+            if !mem_idx.is_empty() {
+                prompt.push_str("\n\n");
+                prompt.push_str(&mem_idx);
+            }
+            if let Some(plugin_extra) = &self.plugin_prompt_extra
+                && !plugin_extra.trim().is_empty()
+            {
+                prompt.push_str("\n\n");
+                prompt.push_str(plugin_extra);
+            }
         }
         if let Some(note) = &self.turn_system_note
             && !note.trim().is_empty()
@@ -1812,5 +1851,53 @@ mod tests {
             .list_entries(session.session_id(), None, None)
             .expect("entries");
         assert_eq!(entries.len(), 6);
+    }
+
+    #[test]
+    fn chat_mode_and_restrict_tools_strip_coding_tools_and_scope() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let llm: Arc<dyn LlmProvider> = Arc::new(HttpLlmClient::new(
+            reqwest::Client::new(),
+            ProviderEndpoint {
+                base_url: "http://127.0.0.1:1".to_string(),
+                auth: AuthScheme::Bearer("test".to_string()),
+            },
+            ProviderPolicy::AllowList(vec!["perturn".to_string()]),
+        ));
+        let tools = Arc::new(ToolRegistry::with_builtins());
+        let store = Arc::new(SqliteSessionStore::open_in_memory().expect("db"));
+        let mut session = AgentSession::open(
+            SessionOptions {
+                workspace: dir.path().join("chat"),
+                home_dir: None,
+                provider: "perturn".to_string(),
+                wire: WireProtocol::OpenAiChat,
+                model: "auto".to_string(),
+                approval_policy: ApprovalPolicy::AutoRead,
+                max_steps_per_turn: 10,
+                headless: false,
+                system_prompt_extra: None,
+                ui_handler: None,
+                session_id: None,
+                enable_subagents: true,
+                auto_compact_threshold_pct: 85,
+                subagent_meta: None,
+            },
+            llm,
+            tools,
+            store,
+        )
+        .expect("open session");
+
+        session.set_chat_mode(true);
+        session.restrict_tools(&["web_search".to_string(), "web_fetch".to_string()]);
+
+        let req = session.build_llm_request(&TurnMode::Agent);
+        let names: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["web_fetch", "web_search"]);
+        assert!(req.system_prompt.contains("This is a Chat, not a project"));
+        assert!(!req.system_prompt.contains("Always inspect files with `read`"));
+        assert!(!req.extra_headers.contains_key("X-Agentdox-Scope"));
+        assert!(!req.extra_headers.contains_key("X-Agentdox-Origin"));
     }
 }
