@@ -102,7 +102,7 @@ A repository's `<workspace>/.perturn/config.toml` can customize defaults and **t
 **Platform backends:**
 - **Linux:** Bubblewrap (`bwrap`) with unshared namespaces, read-only system mounts, writable workspace bind, and `--unshare-net` in `workspace-offline` / `read-only`.
 - **macOS:** Seatbelt (`sandbox-exec`) with dynamic profile rules restricting writes to the workspace and blocking outbound network in offline/read-only modes.
-- **Windows:** Restricted subprocess execution + comprehensive ambient secret environment scrubbing (`*_API_KEY`, `*_TOKEN`, `AWS_*`, `GITHUB_TOKEN`, etc.).
+- **Windows:** Native **Win32 Job Objects** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` ensuring timeouts/cancels terminate the entire descendant process tree, `JOB_OBJECT_LIMIT_ACTIVE_PROCESS` cap of 16/64 processes, `JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION`, and full `JOBOBJECT_BASIC_UI_RESTRICTIONS` blocking clipboard reads/writes, desktop/display tampering, cross-window UI handle access, and shutdown calls) combined with `Restricted` PowerShell execution policy, pinned workspace cwd, and comprehensive ambient secret environment scrubbing (`*_API_KEY`, `*_TOKEN`, `AWS_*`, `GITHUB_TOKEN`, etc.). (Kernel filesystem/network isolation on Windows still requires WSL or AppContainer.)
 - **Fail-closed auto-approve guard:** Combining `-y` / `--yes` with a non-`off` sandbox mode refuses to fall back to unsandboxed execution if the native OS sandbox binary is missing.
 
 ---

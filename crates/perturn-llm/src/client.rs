@@ -1,7 +1,7 @@
 //! Unified HTTP streaming LLM client with provider policy enforcement, dynamic header
 //! middleware, OpenRouter attribution, and retry/backoff on transient upstream errors.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures_util::StreamExt as _;
@@ -141,6 +141,14 @@ impl HttpLlmClient {
                 Ok(res) => {
                     let status = res.status().as_u16();
                     let retryable = matches!(status, 429 | 500 | 502 | 503 | 504 | 529);
+                    let retry_after_ms = if retryable {
+                        res.headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(parse_retry_after_ms)
+                    } else {
+                        None
+                    };
                     let msg = res.text().await.unwrap_or_default();
                     let scrubbed = scrub_error_secrets(msg.trim());
                     let summary = if scrubbed.chars().count() > 300 {
@@ -152,8 +160,8 @@ impl HttpLlmClient {
                         scrubbed
                     };
                     if retryable && attempt < self.max_retries {
-                        let backoff_ms = 500u64 * (1u64 << attempt.min(4));
-                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        let delay_ms = compute_retry_delay_ms(attempt, retry_after_ms);
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                         continue;
                     }
                     return Err(LlmError::HttpStatus {
@@ -164,8 +172,8 @@ impl HttpLlmClient {
                 }
                 Err(err) => {
                     if attempt < self.max_retries {
-                        let backoff_ms = 500u64 * (1u64 << attempt.min(4));
-                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        let delay_ms = compute_retry_delay_ms(attempt, None);
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                         continue;
                     }
                     return Err(LlmError::Transport(scrub_error_secrets(&err.to_string())));
@@ -556,6 +564,131 @@ async fn fetch_perturn_router_decision(
     } else {
         None
     }
+}
+
+/// Maximum delay honored from an upstream `Retry-After` header (60 seconds).
+const MAX_RETRY_AFTER_MS: u64 = 60_000;
+/// Maximum base exponential backoff delay when `Retry-After` is absent (16 seconds).
+const MAX_BACKOFF_BASE_MS: u64 = 16_000;
+
+/// Parses an HTTP `Retry-After` header value into milliseconds, clamped to `0..=60_000`.
+///
+/// Supports both integer delta-seconds (e.g. `Retry-After: 5`) and RFC 7231 IMF-fixdate
+/// HTTP-date timestamps (e.g. `Wed, 21 Oct 2015 07:28:00 GMT`).
+pub(crate) fn parse_retry_after_ms(raw: &str) -> Option<u64> {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    parse_retry_after_ms_at(raw, now_secs)
+}
+
+fn parse_retry_after_ms_at(raw: &str, now_unix_secs: u64) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(secs.saturating_mul(1000).min(MAX_RETRY_AFTER_MS));
+    }
+    let target_secs = parse_http_date_unix_secs(trimmed)?;
+    let delta_secs = target_secs.saturating_sub(now_unix_secs);
+    Some(delta_secs.saturating_mul(1000).min(MAX_RETRY_AFTER_MS))
+}
+
+/// Parses an RFC 7231 IMF-fixdate (`Day, DD Mon YYYY HH:MM:SS GMT`) into Unix epoch seconds.
+fn parse_http_date_unix_secs(raw: &str) -> Option<u64> {
+    let mut parts = raw.split_ascii_whitespace();
+    let _dow = parts.next()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    let mon_str = parts.next()?;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let hms = parts.next()?;
+    let tz = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if !tz.eq_ignore_ascii_case("GMT") && !tz.eq_ignore_ascii_case("UTC") {
+        return None;
+    }
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
+    let month: u32 = match mon_str.to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day == 0 || day > max_day {
+        return None;
+    }
+
+    let mut time_parts = hms.split(':');
+    let hour: u64 = time_parts.next()?.parse().ok()?;
+    let minute: u64 = time_parts.next()?.parse().ok()?;
+    let second: u64 = time_parts.next()?.parse().ok()?;
+    if time_parts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+
+    // Civil date to days since 1970-01-01 (Howard Hinnant algorithm).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let days_u64 = u64::try_from(days).ok()?;
+
+    days_u64
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)
+}
+
+/// Computes the retry delay in milliseconds: honors a clamped `Retry-After` header when present,
+/// or falls back to capped exponential backoff (`500ms * 2^attempt.min(4)`, max 16s) plus up to
+/// +25% lightweight jitter to prevent thundering herds during parallel `/batch` fan-outs.
+pub(crate) fn compute_retry_delay_ms(attempt: usize, retry_after_ms: Option<u64>) -> u64 {
+    if let Some(ms) = retry_after_ms {
+        return ms.min(MAX_RETRY_AFTER_MS);
+    }
+    let shift = u32::try_from(attempt.min(4)).unwrap_or(4);
+    let base_ms = (500u64 << shift).min(MAX_BACKOFF_BASE_MS);
+    let max_jitter_ms = base_ms / 4;
+    base_ms.saturating_add(lightweight_jitter_ms(attempt, max_jitter_ms))
+}
+
+fn lightweight_jitter_ms(attempt: usize, max_jitter_ms: u64) -> u64 {
+    if max_jitter_ms == 0 {
+        return 0;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u64, |d| u64::from(d.subsec_nanos()));
+    let mut x = nanos ^ ((attempt as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    x % (max_jitter_ms + 1)
 }
 
 fn validate_gemini_model(model: &str) -> Result<(), LlmError> {
@@ -1008,5 +1141,132 @@ mod tests {
             );
             assert!(!msg.contains("evil"), "error leaked query key: {msg}");
         }
+    }
+
+    #[test]
+    fn parse_retry_after_ms_handles_delta_seconds_whitespace_clamping_and_http_dates() {
+        assert_eq!(parse_retry_after_ms("0"), Some(0));
+        assert_eq!(parse_retry_after_ms("5"), Some(5_000));
+        assert_eq!(parse_retry_after_ms("  12  "), Some(12_000));
+        assert_eq!(parse_retry_after_ms("60"), Some(60_000));
+        assert_eq!(parse_retry_after_ms("120"), Some(60_000));
+        assert_eq!(parse_retry_after_ms("999999999"), Some(60_000));
+
+        // Invalid headers return None.
+        assert_eq!(parse_retry_after_ms(""), None);
+        assert_eq!(parse_retry_after_ms("   "), None);
+        assert_eq!(parse_retry_after_ms("-5"), None);
+        assert_eq!(parse_retry_after_ms("not-a-date"), None);
+        assert_eq!(parse_retry_after_ms("Wed, 31 Feb 2026 07:28:00 GMT"), None);
+        assert_eq!(parse_retry_after_ms("Wed, 21 Oct 2015 07:28:00 PST"), None);
+
+        // RFC 7231 HTTP-date: Wed, 21 Oct 2015 07:28:00 GMT == 1_445_412_480
+        let target_unix = 1_445_412_480u64;
+        assert_eq!(
+            parse_retry_after_ms_at("Wed, 21 Oct 2015 07:28:00 GMT", target_unix - 15),
+            Some(15_000)
+        );
+        // Past HTTP-date clamps to 0ms.
+        assert_eq!(
+            parse_retry_after_ms_at("Wed, 21 Oct 2015 07:28:00 GMT", target_unix + 30),
+            Some(0)
+        );
+        // Far-future HTTP-date clamps to 60_000ms.
+        assert_eq!(
+            parse_retry_after_ms_at("Wed, 21 Oct 2015 07:28:00 GMT", target_unix - 300),
+            Some(60_000)
+        );
+        // Live `parse_retry_after_ms` on a historical HTTP-date returns Some(0).
+        assert_eq!(
+            parse_retry_after_ms("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn compute_retry_delay_ms_respects_retry_after_and_jittered_backoff_bounds() {
+        assert_eq!(compute_retry_delay_ms(0, Some(0)), 0);
+        assert_eq!(compute_retry_delay_ms(0, Some(3_500)), 3_500);
+        assert_eq!(compute_retry_delay_ms(2, Some(90_000)), 60_000);
+
+        let expected_bases = [
+            (0usize, 500u64),
+            (1, 1_000),
+            (2, 2_000),
+            (3, 4_000),
+            (4, 8_000),
+            (9, 8_000),
+        ];
+        for (attempt, base) in expected_bases {
+            let max_with_jitter = base + base / 4;
+            for _ in 0..8 {
+                let delay = compute_retry_delay_ms(attempt, None);
+                assert!(
+                    (base..=max_with_jitter).contains(&delay),
+                    "attempt {attempt}: delay {delay}ms outside [{base}, {max_with_jitter}]"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_429_honoring_zero_retry_after_header() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind retry test");
+        let port = listener.local_addr().expect("addr").port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        tokio::spawn(async move {
+            for i in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    if i == 0 {
+                        let body = "rate limited";
+                        let resp = format!(
+                            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                            sse.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                }
+            }
+        });
+
+        let client = HttpLlmClient::new(
+            test_http(),
+            ProviderEndpoint {
+                base_url: format!("http://127.0.0.1:{port}"),
+                auth: AuthScheme::Bearer("k".to_string()),
+            },
+            ProviderPolicy::AllowAll,
+        );
+        let req = LlmRequest {
+            provider: "openai".to_string(),
+            wire: WireProtocol::OpenAiChat,
+            model: "gpt-5".to_string(),
+            system_prompt: "sys".to_string(),
+            messages: vec![Message::user_text("hi")],
+            tools: vec![],
+            max_tokens: None,
+            reasoning_effort: None,
+            extra_headers: BTreeMap::new(),
+        };
+        let events = collect_events(client.stream(&req).await.expect("retry succeeded")).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(events.contains(&StreamEvent::TextDelta("ok".to_string())));
     }
 }

@@ -137,13 +137,15 @@ Supported `action` values:
 
 | Direction | Method | Purpose |
 | --- | --- | --- |
-| Client → Agent | `initialize` | Negotiates ACP protocol version (`1`) and advertises agent capabilities (`loadSession`, prompt image/text support). |
-| Client → Agent | `session/new` | Creates a new session scoped to the requested `cwd` and returns `{ sessionId }`. |
-| Client → Agent | `session/load` | Resumes an existing persisted SQLite session by ID and replays its transcript as `session/update` notifications. |
-| Client → Agent | `session/prompt` | Starts an agent turn from ACP content blocks (`text`, `image`, `resource_link`) and returns `{ stopReason }`. |
+| Client → Agent | `initialize` | Negotiates ACP protocol version (`1`) and advertises agent capabilities (`loadSession`, `sessionCapabilities.list`, prompt image/text/embedded context support). |
+| Client → Agent | `session/new` | Creates a new session scoped to the requested `cwd`, returns `{ sessionId, modes, models }`, and emits `available_commands_update`. |
+| Client → Agent | `session/load` | Resumes an existing persisted SQLite session by ID, replays its transcript as `session/update` notifications, and emits `available_commands_update`. |
+| Client → Agent | `session/list` | Lists persisted SQLite sessions for the active workspace (with optional `limit` and `cursor` pagination). |
+| Client → Agent | `session/set_mode` / `session/set_model` | Switches active `TurnMode` (`agent`, `ask`, `plan`) or active model live. |
+| Client → Agent | `session/prompt` | Starts an agent turn from ACP content blocks (`text`, `image`, `resource`, `resource_link`) or executes in-session slash commands (`/init`, `/review`, `/compact`, `/effort`, `/sandbox`, `/plan`, `/clear`, `/batch`, `/worktree`, `/<skill>`), returning `{ stopReason }`. |
 | Client → Agent | `session/cancel` | Aborts the active turn cleanly via `CancellationToken`. |
-| Agent → Client | `session/update` | Streams `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, and `plan` updates. |
-| Agent → Client | `session/request_permission` | Bridges `UiRequest::Approval` prompts (allow once, allow session, reject) back to the editor UI. |
+| Agent → Client | `session/update` | Streams `available_commands_update`, `current_mode_update`, `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update` (with structured `diff` blocks, `locations`, `rawOutput`, and live subagent/`wt:` worktree progress), and live `plan` updates from `todo`. |
+| Agent → Client | `session/request_permission` | Bridges `UiRequest::Approval` prompts (allow once, allow session, reject) back to the editor UI with diff and location metadata. |
 
 ### Example Editor Configuration (Zed `settings.json`)
 

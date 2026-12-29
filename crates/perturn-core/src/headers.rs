@@ -193,7 +193,10 @@ mod tests {
             None,
             true,
         );
-        assert_eq!(headers.get("X-Omp-Session").map(String::as_str), Some("sess-1"));
+        assert_eq!(
+            headers.get("X-Omp-Session").map(String::as_str),
+            Some("sess-1")
+        );
         assert!(!headers.contains_key("X-Agentdox-Scope"));
         assert!(!headers.contains_key("X-Agentdox-Origin"));
     }

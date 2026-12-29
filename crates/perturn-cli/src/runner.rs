@@ -3,7 +3,7 @@
 
 use std::env;
 use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -13,7 +13,7 @@ use perturn_auth::{
     fetch_harness_policy, resolve_valid_credential,
 };
 use perturn_core::{
-    AcpServer, AgentSession, BatchTaskSpec, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+    AcpServer, AcpSlashCommand, AgentSession, BatchTaskSpec, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
     PermissionRulesConfig, SessionOptions, ToolApprovalOverride, create_isolated_worktree,
     diff_worktree_full, discover_models, merge_worktree_into_main, remove_worktree, run_rpc_stdio,
 };
@@ -60,6 +60,7 @@ pub struct LaunchParams {
     pub max_turns: Option<usize>,
     pub max_budget_usd: Option<f64>,
     pub output_schema: Option<PathBuf>,
+    pub transcript_out: Option<PathBuf>,
     pub allowed_tools: Option<Vec<String>>,
     pub no_mcp: bool,
 }
@@ -356,7 +357,10 @@ fn check_auto_approve_sandbox(
         SandboxBackend::WindowsRestrictedEnv => Ok(Some(format!(
             "[warning] `--yes` with `--sandbox {mode}` on Windows uses `windows-restricted-env` (scrubbed env + Restricted PowerShell policy only; kernel filesystem/network isolation requires AppContainer or WSL)."
         ))),
-        SandboxBackend::Bubblewrap | SandboxBackend::Seatbelt | SandboxBackend::None => Ok(None),
+        SandboxBackend::Bubblewrap
+        | SandboxBackend::Seatbelt
+        | SandboxBackend::WindowsJobObject
+        | SandboxBackend::None => Ok(None),
     }
 }
 
@@ -568,8 +572,9 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
     let is_acp = params.mode == RunMode::Acp;
     let chat_mode = env::var("PERTURN_CHAT").is_ok_and(|v| !v.trim().is_empty());
     let automation_mode = env::var("PERTURN_AUTOMATION").is_ok_and(|v| !v.trim().is_empty());
-    let headless =
-        params.prompt.is_some() || matches!(params.mode, RunMode::Print | RunMode::Json) || automation_mode;
+    let headless = params.prompt.is_some()
+        || matches!(params.mode, RunMode::Print | RunMode::Json)
+        || automation_mode;
     let use_tui = !headless
         && !is_rpc
         && !is_acp
@@ -672,6 +677,7 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
             params.turn_mode,
             params.mode,
             params.max_budget_usd,
+            params.transcript_out.as_deref(),
         )
         .await;
         session.notify_stop("print_exit").await;
@@ -679,8 +685,23 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
     } else if is_rpc {
         run_rpc_stdio(session).await.map_err(Into::into)
     } else if is_acp {
+        let acp_commands: Vec<AcpSlashCommand> = plugins
+            .lock()
+            .map(|guard| {
+                guard
+                    .commands()
+                    .into_iter()
+                    .map(|cmd| AcpSlashCommand {
+                        name: cmd.name,
+                        description: cmd.description,
+                        input_hint: Some("[args]".to_string()),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         AcpServer::new(session)
             .with_mode(params.turn_mode)
+            .with_commands(acp_commands)
             .run_stdio()
             .await
             .map_err(Into::into)
@@ -769,11 +790,67 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
     run_res
 }
 
-struct OneShotSummary {
-    budget_exceeded: bool,
-    resolved_model: Option<String>,
-    cost_usd: Option<f64>,
-    turns: usize,
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OneShotSummary {
+    pub(crate) budget_exceeded: bool,
+    pub(crate) aborted: bool,
+    pub(crate) resolved_model: Option<String>,
+    pub(crate) assistant_text: String,
+    pub(crate) called_tools: Vec<String>,
+    pub(crate) cost_usd: Option<f64>,
+    pub(crate) turns: usize,
+    pub(crate) input_tokens: u64,
+    pub(crate) output_tokens: u64,
+    pub(crate) cache_read_tokens: u64,
+    pub(crate) cache_write_tokens: u64,
+}
+
+impl OneShotSummary {
+    fn record_event(
+        &mut self,
+        ev: &AgentEvent,
+        max_budget_usd: Option<f64>,
+        budget_cancel: &CancellationToken,
+    ) {
+        match ev {
+            AgentEvent::MessageDelta { text, .. } => {
+                self.assistant_text.push_str(text);
+            }
+            AgentEvent::ToolStarted { name, .. } => {
+                self.called_tools.push(name.clone());
+            }
+            AgentEvent::ModelResolved { model, .. } if !model.is_empty() => {
+                self.resolved_model = Some(model.clone());
+            }
+            AgentEvent::TurnSettled {
+                usage,
+                aborted: ev_aborted,
+                ..
+            } => {
+                self.turns += 1;
+                self.aborted |= *ev_aborted;
+                self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
+                self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
+                self.cache_read_tokens = self
+                    .cache_read_tokens
+                    .saturating_add(usage.cache_read_tokens);
+                self.cache_write_tokens = self
+                    .cache_write_tokens
+                    .saturating_add(usage.cache_write_tokens);
+                if let Some(c) = usage.cost_usd {
+                    let spend = self.cost_usd.unwrap_or(0.0) + c;
+                    self.cost_usd = Some(spend);
+                    if let Some(cap) = max_budget_usd
+                        && spend > cap
+                    {
+                        self.budget_exceeded = true;
+                        budget_cancel.cancel();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 const fn ndjson_event_type(ev: &AgentEvent) -> &'static str {
@@ -812,20 +889,76 @@ pub(crate) fn format_run_completed_ndjson(
     session_id: Uuid,
     provider: &str,
     model: &str,
-    resolved_model: Option<&str>,
-    cost_usd: Option<f64>,
-    turns: usize,
+    summary: &OneShotSummary,
 ) -> Option<String> {
     serde_json::to_string(&serde_json::json!({
         "type": "run.completed",
         "session_id": session_id.to_string(),
         "provider": provider,
         "model": model,
-        "resolved_model": resolved_model,
-        "cost_usd": cost_usd,
-        "turns": turns,
+        "resolved_model": summary.resolved_model,
+        "assistant_text": summary.assistant_text,
+        "called_tools": summary.called_tools,
+        "cost_usd": summary.cost_usd,
+        "turns": summary.turns,
+        "usage": {
+            "input_tokens": summary.input_tokens,
+            "output_tokens": summary.output_tokens,
+            "cache_read_tokens": summary.cache_read_tokens,
+            "cache_write_tokens": summary.cache_write_tokens,
+        },
+        "aborted": summary.aborted || summary.budget_exceeded,
     }))
     .ok()
+}
+
+/// Builds the JSON array payload written by `--transcript-out <PATH>`, directly compatible with
+/// `perturn eval <suite> --transcript <PATH>`.
+pub(crate) fn build_transcript_json(
+    session_id: Uuid,
+    provider: &str,
+    model: &str,
+    summary: &OneShotSummary,
+) -> serde_json::Value {
+    serde_json::json!([{
+        "session_id": session_id.to_string(),
+        "provider": provider,
+        "model": model,
+        "resolved_model": summary.resolved_model,
+        "assistant_text": summary.assistant_text,
+        "called_tools": summary.called_tools,
+        "turns": summary.turns,
+        "cost_usd": summary.cost_usd,
+        "usage": {
+            "input_tokens": summary.input_tokens,
+            "output_tokens": summary.output_tokens,
+            "cache_read_tokens": summary.cache_read_tokens,
+            "cache_write_tokens": summary.cache_write_tokens,
+        },
+        "aborted": summary.aborted || summary.budget_exceeded,
+    }])
+}
+
+fn write_transcript_out(
+    path: &Path,
+    session_id: Uuid,
+    provider: &str,
+    model: &str,
+    summary: &OneShotSummary,
+) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            anyhow::anyhow!(
+                "create --transcript-out directory {}: {e}",
+                parent.display()
+            )
+        })?;
+    }
+    let payload = build_transcript_json(session_id, provider, model, summary);
+    let rendered = format!("{}\n", serde_json::to_string_pretty(&payload)?);
+    std::fs::write(path, rendered)
+        .map_err(|e| anyhow::anyhow!("write --transcript-out {}: {e}", path.display()))?;
+    Ok(())
 }
 
 fn write_ndjson_line(line: &str) {
@@ -840,38 +973,17 @@ async fn run_one_shot(
     turn_mode: TurnMode,
     run_mode: RunMode,
     max_budget_usd: Option<f64>,
+    transcript_out: Option<&Path>,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let json_mode = run_mode == RunMode::Json;
     let cancel = CancellationToken::new();
     let budget_cancel = cancel.clone();
     let printer = tokio::spawn(async move {
-        let mut spend = 0.0f64;
-        let mut has_cost = false;
-        let mut budget_exceeded = false;
         let mut printed_text = false;
-        let mut resolved_model: Option<String> = None;
-        let mut turns = 0usize;
+        let mut summary = OneShotSummary::default();
         while let Some(ev) = rx.recv().await {
-            match &ev {
-                AgentEvent::ModelResolved { model, .. } if !model.is_empty() => {
-                    resolved_model = Some(model.clone());
-                }
-                AgentEvent::TurnSettled { usage, .. } => {
-                    turns += 1;
-                    if let Some(c) = usage.cost_usd {
-                        spend += c;
-                        has_cost = true;
-                        if let Some(cap) = max_budget_usd
-                            && spend > cap
-                        {
-                            budget_exceeded = true;
-                            budget_cancel.cancel();
-                        }
-                    }
-                }
-                _ => {}
-            }
+            summary.record_event(&ev, max_budget_usd, &budget_cancel);
             if json_mode {
                 if let Some(line) = format_ndjson_event(&ev) {
                     write_ndjson_line(&line);
@@ -880,12 +992,7 @@ async fn run_one_shot(
                 render_single_text_event(ev, &mut printed_text);
             }
         }
-        OneShotSummary {
-            budget_exceeded,
-            resolved_model,
-            cost_usd: has_cost.then_some(spend),
-            turns,
-        }
+        summary
     });
 
     let ctrl_c_cancel = cancel.clone();
@@ -897,20 +1004,22 @@ async fn run_one_shot(
 
     let res = session.run_turn(prompt, turn_mode, cancel, &tx).await;
     drop(tx);
-    let summary = printer.await.unwrap_or(OneShotSummary {
-        budget_exceeded: false,
-        resolved_model: None,
-        cost_usd: None,
-        turns: 0,
-    });
+    let summary = printer.await.unwrap_or_default();
+    if let Some(path) = transcript_out {
+        write_transcript_out(
+            path,
+            session.session_id(),
+            session.provider(),
+            session.model(),
+            &summary,
+        )?;
+    }
     if json_mode
         && let Some(line) = format_run_completed_ndjson(
             session.session_id(),
             session.provider(),
             session.model(),
-            summary.resolved_model.as_deref(),
-            summary.cost_usd,
-            summary.turns,
+            &summary,
         )
     {
         write_ndjson_line(&line);
@@ -1236,15 +1345,21 @@ mod tests {
         }
 
         let sid = Uuid::nil();
-        let completed_line = format_run_completed_ndjson(
-            sid,
-            "perturn",
-            "auto",
-            Some("anthropic/claude-sonnet-4"),
-            Some(0.0042),
-            1,
-        )
-        .expect("serialize run.completed");
+        let one_shot = OneShotSummary {
+            budget_exceeded: false,
+            aborted: false,
+            resolved_model: Some("anthropic/claude-sonnet-4".to_string()),
+            assistant_text: "hello world".to_string(),
+            called_tools: vec!["read".to_string(), "grep".to_string()],
+            cost_usd: Some(0.0042),
+            turns: 1,
+            input_tokens: 100,
+            output_tokens: 25,
+            cache_read_tokens: 40,
+            cache_write_tokens: 10,
+        };
+        let completed_line = format_run_completed_ndjson(sid, "perturn", "auto", &one_shot)
+            .expect("serialize run.completed");
         assert!(!completed_line.contains('\n'));
         let summary: Value = serde_json::from_str(&completed_line).expect("valid json");
         assert_eq!(summary["type"], "run.completed");
@@ -1252,8 +1367,58 @@ mod tests {
         assert_eq!(summary["provider"], "perturn");
         assert_eq!(summary["model"], "auto");
         assert_eq!(summary["resolved_model"], "anthropic/claude-sonnet-4");
+        assert_eq!(summary["assistant_text"], "hello world");
+        assert_eq!(summary["called_tools"], serde_json::json!(["read", "grep"]));
         assert_eq!(summary["cost_usd"], 0.0042);
         assert_eq!(summary["turns"], 1);
+        assert_eq!(summary["usage"]["input_tokens"], 100);
+        assert_eq!(summary["usage"]["output_tokens"], 25);
+        assert_eq!(summary["usage"]["cache_read_tokens"], 40);
+        assert_eq!(summary["usage"]["cache_write_tokens"], 10);
+        assert_eq!(summary["aborted"], false);
+    }
+
+    #[test]
+    fn transcript_out_json_is_compatible_with_eval_transcript() {
+        let sid = Uuid::nil();
+        let one_shot = OneShotSummary {
+            budget_exceeded: false,
+            aborted: true,
+            resolved_model: Some("openai/gpt-5".to_string()),
+            assistant_text: "All tests pass.".to_string(),
+            called_tools: vec!["read".to_string(), "bash".to_string()],
+            cost_usd: Some(0.0125),
+            turns: 2,
+            input_tokens: 500,
+            output_tokens: 120,
+            cache_read_tokens: 200,
+            cache_write_tokens: 50,
+        };
+        let dir = env::temp_dir().join(format!("perturn-transcript-test-{}", Uuid::new_v4()));
+        let out_path = dir.join("nested").join("transcript.json");
+        write_transcript_out(&out_path, sid, "perturn", "auto", &one_shot)
+            .expect("write transcript");
+
+        let raw = std::fs::read_to_string(&out_path).expect("read transcript");
+        let _ = std::fs::remove_dir_all(&dir);
+        let parsed: Vec<perturn_core::EvalTranscript> =
+            serde_json::from_str(&raw).expect("compatible with perturn_core::EvalTranscript");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].assistant_text, "All tests pass.");
+        assert_eq!(parsed[0].called_tools, vec!["read", "bash"]);
+        assert_eq!(parsed[0].turns, 2);
+        assert_eq!(parsed[0].cost_usd, Some(0.0125));
+
+        let raw_val: Value = serde_json::from_str(&raw).expect("valid json array");
+        assert_eq!(raw_val[0]["session_id"], sid.to_string());
+        assert_eq!(raw_val[0]["provider"], "perturn");
+        assert_eq!(raw_val[0]["model"], "auto");
+        assert_eq!(raw_val[0]["resolved_model"], "openai/gpt-5");
+        assert_eq!(raw_val[0]["usage"]["input_tokens"], 500);
+        assert_eq!(raw_val[0]["usage"]["output_tokens"], 120);
+        assert_eq!(raw_val[0]["usage"]["cache_read_tokens"], 200);
+        assert_eq!(raw_val[0]["usage"]["cache_write_tokens"], 50);
+        assert_eq!(raw_val[0]["aborted"], true);
     }
 
     #[test]

@@ -106,6 +106,10 @@ struct Cli {
     #[arg(long)]
     output_schema: Option<PathBuf>,
 
+    /// Path to write a JSON transcript array at the end of a headless run (compatible with `perturn eval --transcript`).
+    #[arg(long = "transcript-out")]
+    transcript_out: Option<PathBuf>,
+
     /// Resume an existing session by UUID from ~/.perturn/sessions.db.
     #[arg(long, global = true)]
     resume: Option<Uuid>,
@@ -595,6 +599,7 @@ async fn main() -> Result<()> {
                 max_turns: cli.max_turns,
                 max_budget_usd: cli.max_budget_usd,
                 output_schema: cli.output_schema,
+                transcript_out: None,
                 allowed_tools: parse_tools_allowlist(cli.tools.as_deref()),
                 no_mcp: cli.no_mcp,
             })
@@ -669,6 +674,7 @@ async fn main() -> Result<()> {
                     max_turns: cli.max_turns,
                     max_budget_usd: cli.max_budget_usd,
                     output_schema: cli.output_schema,
+                    transcript_out: cli.transcript_out,
                     allowed_tools: parse_tools_allowlist(cli.tools.as_deref()),
                     no_mcp: cli.no_mcp,
                 })
@@ -714,6 +720,7 @@ async fn main() -> Result<()> {
                 max_turns: cli.max_turns,
                 max_budget_usd: cli.max_budget_usd,
                 output_schema: cli.output_schema,
+                transcript_out: cli.transcript_out,
                 allowed_tools: parse_tools_allowlist(cli.tools.as_deref()),
                 no_mcp: cli.no_mcp,
             })
@@ -1707,6 +1714,12 @@ fn run_doctor(
             cfg.default_provider, cfg.default_model, cfg.approval_policy
         );
     }
+    println!(
+        "os sandbox:     {}",
+        detect_sandbox_backend(SandboxMode::WorkspaceWrite)
+    );
+    println!("acp server:     available (perturn acp)");
+    println!("worktrees:      {}", format_doctor_worktrees(cwd));
 
     println!("\nproviders:");
     for (name, provider) in &cfg.providers {
@@ -1827,9 +1840,49 @@ fn run_doctor(
     Ok(())
 }
 
+fn format_doctor_worktrees(cwd: &std::path::Path) -> String {
+    match list_worktrees(cwd) {
+        Ok(entries) => {
+            let active = entries.iter().filter(|e| e.is_perturn).count();
+            format!("{active} active perturn/wt-*")
+        }
+        Err(_) => "none".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_transcript_out_flag_for_headless_runs() {
+        let parsed = Cli::try_parse_from([
+            "perturn",
+            "-p",
+            "summarize",
+            "--mode",
+            "json",
+            "--transcript-out",
+            "out/transcript.json",
+        ])
+        .expect("parse --transcript-out");
+
+        assert_eq!(parsed.prompt.as_deref(), Some("summarize"));
+        assert_eq!(parsed.mode, RunMode::Json);
+        assert_eq!(
+            parsed.transcript_out,
+            Some(PathBuf::from("out/transcript.json"))
+        );
+    }
+
+    #[test]
+    fn doctor_worktree_summary_handles_non_git_directories_cleanly() {
+        let dir = env::temp_dir().join(format!("perturn-doctor-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let summary = format_doctor_worktrees(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(summary, "none");
+    }
 
     #[test]
     fn acp_subcommand_accepts_global_flags() {

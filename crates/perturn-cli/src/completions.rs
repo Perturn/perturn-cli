@@ -46,7 +46,7 @@ _perturn_completions() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
     local subcommands="login connect refresh token logout sessions mcp plugin trust update eval config doctor models completions acp worktree batch"
-    local top_flags="-p --print --mode --theme --turn-mode --effort --sandbox --no-redact -y --yes -w --worktree --worktree-name --worktree-merge --max-turns --max-budget-usd --output-schema --resume --provider --model --cwd -h --help -V --version"
+    local top_flags="-p --print --mode --theme --turn-mode --effort --sandbox --no-redact -y --yes -w --worktree --worktree-name --worktree-merge --max-turns --max-budget-usd --output-schema --transcript-out --resume --provider --model --cwd -h --help -V --version"
 
     subcmd=""
     local i
@@ -88,7 +88,7 @@ _perturn_completions() {
             COMPREPLY=( $(compgen -d -- "${cur}") )
             return 0
             ;;
-        --output-schema|--transcript)
+        --output-schema|--transcript|--transcript-out)
             COMPREPLY=( $(compgen -f -- "${cur}") )
             return 0
             ;;
@@ -198,6 +198,7 @@ _perturn() {
         '--max-turns[Maximum tool-call steps per turn]:turns:' \
         '--max-budget-usd[Abort headless run if spend exceeds USD cap]:usd:' \
         '--output-schema[Path to JSON Schema file for structured output]:file:_files' \
+        '--transcript-out[Path to write headless run transcript JSON]:file:_files' \
         '--resume[Resume an existing session by UUID]:uuid:' \
         '--provider[Override active provider]:provider:(perturn openai anthropic gemini openrouter ollama)' \
         '--model[Override active model identifier]:model:' \
@@ -336,6 +337,7 @@ complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" 
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l max-turns -r -d 'Maximum tool-call steps per turn'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l max-budget-usd -r -d 'Abort headless run if USD spend exceeds cap'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l output-schema -r -F -d 'Path to JSON Schema file for structured output'
+complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l transcript-out -r -F -d 'Path to write headless run transcript JSON'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l resume -r -d 'Resume an existing session by UUID'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l provider -x -a 'perturn openai anthropic gemini openrouter ollama' -d 'Override active provider'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l model -r -d 'Override active model identifier'
@@ -444,6 +446,7 @@ Register-ArgumentCompleter -Native -CommandName perturn -ScriptBlock {
         @{ Name = '--max-turns';      Tip = 'Maximum tool-call steps per turn' }
         @{ Name = '--max-budget-usd'; Tip = 'Abort headless run if USD spend exceeds cap' }
         @{ Name = '--output-schema';  Tip = 'Path to JSON Schema file for structured output' }
+        @{ Name = '--transcript-out'; Tip = 'Path to write headless run transcript JSON' }
         @{ Name = '--resume';         Tip = 'Resume an existing session by UUID' }
         @{ Name = '--provider';       Tip = 'Override active provider' }
         @{ Name = '--model';          Tip = 'Override active model identifier' }
@@ -559,6 +562,7 @@ mod tests {
         "--max-turns",
         "--max-budget-usd",
         "--output-schema",
+        "--transcript-out",
         "--resume",
         "--provider",
         "--model",

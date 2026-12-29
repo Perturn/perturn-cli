@@ -1896,7 +1896,10 @@ mod tests {
         let names: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, vec!["web_fetch", "web_search"]);
         assert!(req.system_prompt.contains("This is a Chat, not a project"));
-        assert!(!req.system_prompt.contains("Always inspect files with `read`"));
+        assert!(
+            !req.system_prompt
+                .contains("Always inspect files with `read`")
+        );
         assert!(!req.extra_headers.contains_key("X-Agentdox-Scope"));
         assert!(!req.extra_headers.contains_key("X-Agentdox-Origin"));
     }

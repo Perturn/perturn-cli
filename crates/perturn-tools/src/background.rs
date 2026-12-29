@@ -16,7 +16,9 @@ use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use crate::sandbox::{SandboxBackend, SandboxMode, build_sandboxed_command_detailed};
+use crate::sandbox::{
+    SandboxBackend, SandboxMode, SandboxProcessGuard, build_sandboxed_command_detailed,
+};
 use crate::truncate::{DEFAULT_MAX_OUTPUT_BYTES, bound_output};
 use crate::{Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
 
@@ -138,6 +140,13 @@ impl BackgroundTaskManager {
             .command
             .spawn()
             .map_err(|e| format!("spawn background command: {e}"))?;
+        let sandbox_guard = match SandboxProcessGuard::attach(sandbox_mode, &child) {
+            Ok(guard) => guard,
+            Err(err) => {
+                let _ = child.start_kill();
+                return Err(format!("attach sandbox process guard: {err}"));
+            }
+        };
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
@@ -177,11 +186,13 @@ impl BackgroundTaskManager {
                     }
                 }
                 _ = &mut kill_rx => {
+                    sandbox_guard.terminate();
                     let _ = child.kill().await;
                     let _ = child.wait().await;
                     BackgroundTaskStatus::Killed
                 }
             };
+            drop(sandbox_guard);
             if let Ok(mut guard) = entry.lock() {
                 if guard.status == BackgroundTaskStatus::Running {
                     guard.status = final_status;

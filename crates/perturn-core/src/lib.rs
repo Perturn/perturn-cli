@@ -28,7 +28,7 @@ use perturn_llm::ProviderPolicy;
 use perturn_protocol::TurnMode;
 use thiserror::Error;
 
-pub use acp::{ACP_PROTOCOL_VERSION, AcpServer, run_acp_stdio, run_acp_streams};
+pub use acp::{ACP_PROTOCOL_VERSION, AcpServer, AcpSlashCommand, run_acp_stdio, run_acp_streams};
 pub use agent::{AgentSession, SessionOptions, discover_models};
 pub use approval::{
     ApprovalEngine, ApprovalOutcome, ApprovalOverrideResolver, ToolApprovalOverride,

@@ -15,6 +15,7 @@
 //!   `session/prompt` JSON-RPC response.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,13 +23,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::DateTime;
 use perturn_protocol::rpc::{InboundFrame, RpcError, RpcRequest, RpcResponse, error_codes};
 use perturn_protocol::{
-    AgentEvent, ApprovalDecision, ApprovalRisk, ContentBlock, FileDiff, Message, Role,
-    ToolImageAttachment, ToolResultContent, TurnMode, UiRequest, UiResponse,
+    AgentEvent, ApprovalDecision, ApprovalRisk, ContentBlock, FileDiff, Message, ReasoningEffort,
+    Role, SubagentStatus, ToolImageAttachment, ToolResultContent, TurnMode, UiRequest, UiResponse,
 };
-use perturn_session::SessionError;
-use perturn_tools::{UiPromptHandler, summarize_tool_call};
+use perturn_session::{SessionError, SqliteSessionStore};
+use perturn_tools::{SandboxMode, UiPromptHandler, detect_sandbox_backend, summarize_tool_call};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -49,10 +51,19 @@ pub const ACP_PROTOCOL_VERSION: u32 = 1;
 const PERMISSION_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
+/// Slash command advertised to ACP clients via `available_commands_update`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpSlashCommand {
+    pub name: String,
+    pub description: String,
+    pub input_hint: Option<String>,
+}
+
 /// Native Agent Client Protocol (ACP) JSON-RPC 2.0 server wrapping an [`AgentSession`].
 pub struct AcpServer {
     session: AgentSession,
     initial_mode: TurnMode,
+    extra_commands: Vec<AcpSlashCommand>,
 }
 
 impl AcpServer {
@@ -61,6 +72,7 @@ impl AcpServer {
         Self {
             session,
             initial_mode: TurnMode::Agent,
+            extra_commands: Vec::new(),
         }
     }
 
@@ -71,11 +83,20 @@ impl AcpServer {
         self
     }
 
+    /// Registers additional slash commands (e.g., from plugins) advertised via
+    /// `available_commands_update`.
+    #[must_use]
+    pub fn with_commands(mut self, commands: Vec<AcpSlashCommand>) -> Self {
+        self.extra_commands = commands;
+        self
+    }
+
     /// Runs the ACP server on process `stdin` / `stdout`.
     pub async fn run_stdio(self) -> Result<(), CoreError> {
-        run_acp_streams_with_mode(
+        run_acp_streams_with_config(
             self.session,
             self.initial_mode,
+            self.extra_commands,
             tokio::io::stdin(),
             tokio::io::stdout(),
         )
@@ -88,7 +109,14 @@ impl AcpServer {
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        run_acp_streams_with_mode(self.session, self.initial_mode, reader, writer).await
+        run_acp_streams_with_config(
+            self.session,
+            self.initial_mode,
+            self.extra_commands,
+            reader,
+            writer,
+        )
+        .await
     }
 }
 
@@ -339,6 +367,13 @@ fn build_permission_params(
     {
         obj.insert("command".to_string(), json!(cmd));
     }
+    if let Some(file_diff) = diff
+        && let Some(obj) = raw_input.as_object_mut()
+    {
+        obj.insert("addedLines".to_string(), json!(file_diff.added_lines));
+        obj.insert("removedLines".to_string(), json!(file_diff.removed_lines));
+        obj.insert("truncated".to_string(), json!(file_diff.truncated));
+    }
 
     let mut tool_call = json!({
         "toolCallId": request_id,
@@ -352,10 +387,7 @@ fn build_permission_params(
     {
         obj.insert(
             "content".to_string(),
-            json!([{
-                "type": "content",
-                "content": { "type": "text", "text": file_diff.unified_diff }
-            }]),
+            Value::Array(build_diff_content_blocks(file_diff)),
         );
         obj.insert("locations".to_string(), json!([{ "path": file_diff.path }]));
     }
@@ -391,15 +423,21 @@ struct PromptTurn {
     cancel: CancellationToken,
 }
 
+struct SessionInitReply {
+    session_id: String,
+    payload: Value,
+    available_commands: Vec<AcpSlashCommand>,
+}
+
 enum ActorCmd {
     NewSession {
         mode: TurnMode,
-        reply: oneshot::Sender<Result<Value, RpcError>>,
+        reply: oneshot::Sender<Result<SessionInitReply, RpcError>>,
     },
     LoadSession {
         session_id: Uuid,
         mode: TurnMode,
-        reply: oneshot::Sender<Result<Value, RpcError>>,
+        reply: oneshot::Sender<Result<SessionInitReply, RpcError>>,
     },
     SetModel {
         model: String,
@@ -412,8 +450,10 @@ enum ActorCmd {
 struct ActorState {
     transport: Arc<AcpTransport>,
     active_session_id: Arc<Mutex<Uuid>>,
+    active_mode: Arc<Mutex<TurnMode>>,
     active_cancel: Arc<Mutex<Option<CancellationToken>>>,
     is_working: Arc<AtomicBool>,
+    extra_commands: Vec<AcpSlashCommand>,
 }
 
 impl ActorState {
@@ -425,12 +465,18 @@ impl ActorState {
                         Ok(id) => {
                             set_shared_uuid(&self.active_session_id, id);
                             let models = session.list_models().await;
-                            Ok(build_session_state_payload(
-                                id,
-                                &mode,
-                                session.model(),
-                                &models,
-                            ))
+                            let available_commands =
+                                collect_available_commands(&session, &self.extra_commands);
+                            Ok(SessionInitReply {
+                                session_id: id.to_string(),
+                                payload: build_session_state_payload(
+                                    id,
+                                    &mode,
+                                    session.model(),
+                                    &models,
+                                ),
+                                available_commands,
+                            })
                         }
                         Err(err) => {
                             Err(RpcError::new(error_codes::INTERNAL_ERROR, err.to_string()))
@@ -448,12 +494,18 @@ impl ActorState {
                             set_shared_uuid(&self.active_session_id, session_id);
                             replay_session_history(&self.transport, session_id, session.messages());
                             let models = session.list_models().await;
-                            Ok(build_session_state_payload(
-                                session_id,
-                                &mode,
-                                session.model(),
-                                &models,
-                            ))
+                            let available_commands =
+                                collect_available_commands(&session, &self.extra_commands);
+                            Ok(SessionInitReply {
+                                session_id: session_id.to_string(),
+                                payload: build_session_state_payload(
+                                    session_id,
+                                    &mode,
+                                    session.model(),
+                                    &models,
+                                ),
+                                available_commands,
+                            })
                         }
                         Err(CoreError::Session(SessionError::NotFound(missing))) => {
                             Err(RpcError::new(
@@ -506,14 +558,43 @@ impl ActorState {
             set_shared_uuid(&self.active_session_id, target_id);
         }
 
-        let sid = session.session_id().to_string();
+        let sid_uuid = session.session_id();
+        let sid = sid_uuid.to_string();
+
+        let (blocks, mode) = match self
+            .try_handle_slash_command(session, &sid, turn.blocks, turn.mode, &turn.cancel)
+            .await
+        {
+            SlashCommandOutcome::HandledLocally { text, stop_reason } => {
+                if !text.is_empty() {
+                    send_session_update(
+                        &self.transport,
+                        &sid,
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": text },
+                        }),
+                    );
+                }
+                if let Some(id) = turn.req_id {
+                    self.transport
+                        .send_response(&RpcResponse::ok(id, json!({ "stopReason": stop_reason })));
+                }
+                return;
+            }
+            SlashCommandOutcome::RunTurn { blocks, mode } => (blocks, mode),
+        };
+
         let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
         let fwd_transport = Arc::clone(&self.transport);
-        let forwarder =
-            tokio::spawn(async move { forward_turn_events(ev_rx, &fwd_transport, &sid).await });
+        let fwd_store = Arc::clone(session.store());
+        let fwd_sid = sid.clone();
+        let forwarder = tokio::spawn(async move {
+            forward_turn_events(ev_rx, &fwd_transport, &fwd_sid, Some((fwd_store, sid_uuid))).await
+        });
 
         let outcome = session
-            .run_turn_with_blocks(turn.blocks, turn.mode, turn.cancel.clone(), &ev_tx)
+            .run_turn_with_blocks(blocks, mode, turn.cancel.clone(), &ev_tx)
             .await;
         drop(ev_tx);
         let saw_aborted = forwarder.await.unwrap_or(false);
@@ -542,12 +623,201 @@ impl ActorState {
             }
         }
     }
+
+    #[allow(clippy::too_many_lines)]
+    async fn try_handle_slash_command(
+        &self,
+        session: &mut AgentSession,
+        sid: &str,
+        mut blocks: Vec<ContentBlock>,
+        mode: TurnMode,
+        cancel: &CancellationToken,
+    ) -> SlashCommandOutcome {
+        let Some(first_text) = blocks.first().and_then(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        }) else {
+            return SlashCommandOutcome::RunTurn { blocks, mode };
+        };
+
+        let Some((cmd_name, args)) = parse_slash_command_invocation(first_text) else {
+            return SlashCommandOutcome::RunTurn { blocks, mode };
+        };
+        let cmd_lower = cmd_name.to_ascii_lowercase();
+
+        match cmd_lower.as_str() {
+            "compact" => match session.compact_history(cancel.clone()).await {
+                Ok(Some((before, after))) => SlashCommandOutcome::HandledLocally {
+                    text: format!("Compacted conversation history ({before} -> {after} messages)."),
+                    stop_reason: "end_turn",
+                },
+                Ok(None) => SlashCommandOutcome::HandledLocally {
+                    text: "Conversation history is already compact (nothing to summarize)."
+                        .to_string(),
+                    stop_reason: "end_turn",
+                },
+                Err(CoreError::Aborted) => SlashCommandOutcome::HandledLocally {
+                    text: String::new(),
+                    stop_reason: "cancelled",
+                },
+                Err(err) => SlashCommandOutcome::HandledLocally {
+                    text: format!("Compaction failed: {err}"),
+                    stop_reason: "end_turn",
+                },
+            },
+            "effort" => {
+                let text = handle_effort_slash(session, args);
+                SlashCommandOutcome::HandledLocally {
+                    text,
+                    stop_reason: "end_turn",
+                }
+            }
+            "sandbox" => {
+                let text = handle_sandbox_slash(session, args);
+                SlashCommandOutcome::HandledLocally {
+                    text,
+                    stop_reason: "end_turn",
+                }
+            }
+            "plan" => {
+                let next_mode = if mode == TurnMode::Plan {
+                    TurnMode::Agent
+                } else {
+                    TurnMode::Plan
+                };
+                let canonical = mode_id(&next_mode);
+                if let Ok(mut g) = self.active_mode.lock() {
+                    *g = next_mode.clone();
+                }
+                send_session_update(
+                    &self.transport,
+                    sid,
+                    json!({
+                        "sessionUpdate": "current_mode_update",
+                        "currentModeId": canonical,
+                    }),
+                );
+                let text = if next_mode == TurnMode::Plan {
+                    "Turn mode set to plan (read-only planning). Run /plan again to return to agent mode."
+                        .to_string()
+                } else {
+                    "Turn mode set to agent (full tools enabled).".to_string()
+                };
+                SlashCommandOutcome::HandledLocally {
+                    text,
+                    stop_reason: "end_turn",
+                }
+            }
+            "clear" => match session.new_session() {
+                Ok(new_id) => {
+                    set_shared_uuid(&self.active_session_id, new_id);
+                    SlashCommandOutcome::HandledLocally {
+                        text: format!("Started fresh session #{}.", &new_id.to_string()[..8]),
+                        stop_reason: "end_turn",
+                    }
+                }
+                Err(err) => SlashCommandOutcome::HandledLocally {
+                    text: format!("Failed to start fresh session: {err}"),
+                    stop_reason: "end_turn",
+                },
+            },
+            "worktree" => {
+                let text = handle_worktree_slash(session.workspace(), args).await;
+                SlashCommandOutcome::HandledLocally {
+                    text,
+                    stop_reason: "end_turn",
+                }
+            }
+            "init" => {
+                let expanded = "Inspect this repository (README, build manifests, directory layout, tests, and linters) and create or update a concise `AGENTS.md` at the workspace root documenting the project overview, key directories, build/test/lint commands, and coding conventions. Keep it practical and under 120 lines.".to_string();
+                blocks[0] = ContentBlock::Text { text: expanded };
+                SlashCommandOutcome::RunTurn { blocks, mode }
+            }
+            "review" => {
+                let diff_target = args.split_whitespace().next();
+                let diff_cmd = match diff_target {
+                    Some(base) => format!("git diff {base}...HEAD"),
+                    None => "git status --short && git diff".to_string(),
+                };
+                let expanded = format!(
+                    "Run `{diff_cmd}` and provide a concise code review of the changes: highlight bugs, security issues, edge cases, or missing tests with exact file paths and line numbers."
+                );
+                blocks[0] = ContentBlock::Text { text: expanded };
+                SlashCommandOutcome::RunTurn {
+                    blocks,
+                    mode: TurnMode::Ask,
+                }
+            }
+            "batch" => {
+                if !matches!(mode, TurnMode::Agent) {
+                    return SlashCommandOutcome::HandledLocally {
+                        text: "/batch requires Agent mode (switch out of Ask/Plan mode first)."
+                            .to_string(),
+                        stop_reason: "end_turn",
+                    };
+                }
+                let goal = args.trim();
+                if goal.is_empty() {
+                    return SlashCommandOutcome::HandledLocally {
+                        text: "Usage: /batch <goal to decompose across parallel git worktrees>"
+                            .to_string(),
+                        stop_reason: "end_turn",
+                    };
+                }
+                let expanded = format!(
+                    "Decompose the following goal into independent, non-overlapping subtasks and execute them in parallel isolated git worktrees using the `batch` tool (set `merge: false` unless explicitly requested so changes can be reviewed safely). Summarize each worktree's branch, changed files, test results, and merge readiness.\n\nGoal:\n{goal}"
+                );
+                blocks[0] = ContentBlock::Text { text: expanded };
+                SlashCommandOutcome::RunTurn {
+                    blocks,
+                    mode: TurnMode::Agent,
+                }
+            }
+            _ => {
+                if let Some(skill) = session.rules().find_skill(cmd_name) {
+                    let skill_name = skill.name.clone();
+                    match session.rules().load_skill_body(&skill_name) {
+                        Ok(body) => {
+                            let trimmed_args = args.trim();
+                            let expanded = if trimmed_args.is_empty() {
+                                format!("Follow this skill (`{skill_name}`):\n\n{body}")
+                            } else {
+                                format!(
+                                    "Follow this skill (`{skill_name}`):\n\n{body}\n\nUser request: {trimmed_args}"
+                                )
+                            };
+                            blocks[0] = ContentBlock::Text { text: expanded };
+                            SlashCommandOutcome::RunTurn { blocks, mode }
+                        }
+                        Err(err) => SlashCommandOutcome::HandledLocally {
+                            text: format!("Failed to load skill '{skill_name}': {err}"),
+                            stop_reason: "end_turn",
+                        },
+                    }
+                } else {
+                    SlashCommandOutcome::RunTurn { blocks, mode }
+                }
+            }
+        }
+    }
+}
+
+enum SlashCommandOutcome {
+    HandledLocally {
+        text: String,
+        stop_reason: &'static str,
+    },
+    RunTurn {
+        blocks: Vec<ContentBlock>,
+        mode: TurnMode,
+    },
 }
 
 #[allow(clippy::too_many_lines)]
-async fn run_acp_streams_with_mode<R, W>(
+async fn run_acp_streams_with_config<R, W>(
     mut session: AgentSession,
     initial_mode: TurnMode,
+    extra_commands: Vec<AcpSlashCommand>,
     reader: R,
     mut writer: W,
 ) -> Result<(), CoreError>
@@ -569,6 +839,7 @@ where
     });
 
     let workspace = session.workspace().to_path_buf();
+    let store = Arc::clone(session.store());
     let transport = Arc::new(AcpTransport::new(out_tx));
     let active_session_id = Arc::new(Mutex::new(session.session_id()));
     let active_mode = Arc::new(Mutex::new(initial_mode));
@@ -586,8 +857,10 @@ where
     let actor_state = ActorState {
         transport: Arc::clone(&transport),
         active_session_id: Arc::clone(&active_session_id),
+        active_mode: Arc::clone(&active_mode),
         active_cancel: Arc::clone(&active_cancel),
         is_working: Arc::clone(&is_working),
+        extra_commands,
     };
     let actor_task = tokio::spawn(actor_state.run(session, cmd_rx));
 
@@ -595,6 +868,7 @@ where
         transport: &transport,
         cmd_tx: &cmd_tx,
         workspace: &workspace,
+        store: &store,
         active_session_id: &active_session_id,
         active_mode: &active_mode,
         active_cancel: &active_cancel,
@@ -668,9 +942,12 @@ async fn forward_turn_events(
     mut ev_rx: mpsc::UnboundedReceiver<AgentEvent>,
     transport: &AcpTransport,
     session_id: &str,
+    session_store: Option<(Arc<SqliteSessionStore>, Uuid)>,
 ) -> bool {
     let mut saw_aborted = false;
     let mut started_tools: HashSet<String> = HashSet::new();
+    let mut tool_names: HashMap<String, String> = HashMap::new();
+    let mut todo_progress_buf: HashMap<String, String> = HashMap::new();
 
     while let Some(ev) = ev_rx.recv().await {
         match ev {
@@ -706,6 +983,7 @@ async fn forward_turn_events(
                     summary
                 };
                 started_tools.insert(tool_use_id.clone());
+                tool_names.insert(tool_use_id.clone(), name.clone());
                 send_session_update(
                     transport,
                     session_id,
@@ -734,6 +1012,15 @@ async fn forward_turn_events(
                         }],
                     }),
                 );
+                if tool_names.get(&tool_use_id).map(String::as_str) == Some("todo") {
+                    let entry = todo_progress_buf.entry(tool_use_id).or_default();
+                    entry.push_str(&chunk);
+                    if let Some(plan_entries) = parse_plan_entries_from_str(entry)
+                        && !plan_entries.is_empty()
+                    {
+                        emit_plan_update(transport, session_id, &plan_entries);
+                    }
+                }
             }
             AgentEvent::ToolFinished {
                 tool_use_id,
@@ -754,6 +1041,37 @@ async fn forward_turn_events(
                     duration_ms,
                     diff.as_ref(),
                     &images,
+                );
+                let progress_text = todo_progress_buf.remove(&tool_use_id);
+                tool_names.remove(&tool_use_id);
+                if name == "todo" && !is_error {
+                    let from_store = session_store.as_ref().and_then(|(store, sid_uuid)| {
+                        extract_todo_plan_entries_from_store(store, *sid_uuid, &tool_use_id)
+                    });
+                    if let Some(plan_entries) = from_store {
+                        emit_plan_update(transport, session_id, &plan_entries);
+                    } else if let Some(buf) = progress_text.as_deref()
+                        && let Some(plan_entries) = parse_plan_entries_from_str(buf)
+                        && !plan_entries.is_empty()
+                    {
+                        emit_plan_update(transport, session_id, &plan_entries);
+                    }
+                }
+            }
+            AgentEvent::SubagentProgress {
+                subagent_id,
+                label,
+                status,
+                detail,
+            } => {
+                emit_subagent_progress_update(
+                    transport,
+                    session_id,
+                    &mut started_tools,
+                    &subagent_id,
+                    &label,
+                    status,
+                    &detail,
                 );
             }
             AgentEvent::TurnSettled { aborted, .. } => {
@@ -780,8 +1098,7 @@ async fn forward_turn_events(
             | AgentEvent::AttentionChanged { .. }
             | AgentEvent::ContextUsage { .. }
             | AgentEvent::ModelResolved { .. }
-            | AgentEvent::CompactionFinished { .. }
-            | AgentEvent::SubagentProgress { .. } => {}
+            | AgentEvent::CompactionFinished { .. } => {}
         }
     }
 
@@ -816,13 +1133,20 @@ fn emit_tool_finished_update(
 
     let mut content = Vec::new();
     let mut locations = Vec::new();
-    if let Some(file_diff) = diff {
+    let raw_output = if let Some(file_diff) = diff {
         locations.push(json!({ "path": file_diff.path }));
-        content.push(json!({
-            "type": "content",
-            "content": { "type": "text", "text": file_diff.unified_diff }
-        }));
-    }
+        content.extend(build_diff_content_blocks(file_diff));
+        json!({
+            "addedLines": file_diff.added_lines,
+            "removedLines": file_diff.removed_lines,
+            "truncated": file_diff.truncated,
+            "durationMs": duration_ms,
+        })
+    } else {
+        json!({
+            "durationMs": duration_ms,
+        })
+    };
     for img in images {
         content.push(json!({
             "type": "content",
@@ -850,6 +1174,7 @@ fn emit_tool_finished_update(
         "toolCallId": tool_use_id,
         "status": status,
         "content": content,
+        "rawOutput": raw_output,
     });
     if !locations.is_empty()
         && let Some(obj) = update.as_object_mut()
@@ -859,10 +1184,97 @@ fn emit_tool_finished_update(
     send_session_update(transport, session_id, update);
 }
 
+fn emit_subagent_progress_update(
+    transport: &AcpTransport,
+    session_id: &str,
+    started_tools: &mut HashSet<String>,
+    subagent_id: &str,
+    label: &str,
+    status: SubagentStatus,
+    detail: &str,
+) {
+    let tool_call_id = if subagent_id.starts_with("subagent:") {
+        subagent_id.to_string()
+    } else {
+        format!("subagent:{subagent_id}")
+    };
+    let kind = if label.starts_with("wt:") {
+        "execute"
+    } else {
+        "think"
+    };
+    let title = if label.trim().is_empty() {
+        tool_call_id.clone()
+    } else {
+        label.to_string()
+    };
+    let acp_status = match status {
+        SubagentStatus::Starting | SubagentStatus::Running => "in_progress",
+        SubagentStatus::Done => "completed",
+        SubagentStatus::Error | SubagentStatus::Aborted => "failed",
+    };
+
+    let first_seen = started_tools.insert(tool_call_id.clone());
+    if first_seen {
+        send_session_update(
+            transport,
+            session_id,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": tool_call_id,
+                "title": title,
+                "kind": kind,
+                "status": "in_progress",
+            }),
+        );
+    }
+
+    let is_terminal = acp_status != "in_progress";
+    if !first_seen || is_terminal || !detail.trim().is_empty() {
+        let mut update = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": tool_call_id,
+            "title": title,
+            "status": acp_status,
+        });
+        let text = if !detail.trim().is_empty() {
+            Some(detail.to_string())
+        } else if is_terminal {
+            Some(format!("{title} {acp_status}"))
+        } else {
+            None
+        };
+        if let Some(body) = text
+            && let Some(obj) = update.as_object_mut()
+        {
+            obj.insert(
+                "content".to_string(),
+                json!([{
+                    "type": "content",
+                    "content": { "type": "text", "text": body }
+                }]),
+            );
+        }
+        send_session_update(transport, session_id, update);
+    }
+}
+
+fn emit_plan_update(transport: &AcpTransport, session_id: &str, entries: &[Value]) {
+    send_session_update(
+        transport,
+        session_id,
+        json!({
+            "sessionUpdate": "plan",
+            "entries": entries,
+        }),
+    );
+}
+
 struct DispatchCtx<'a> {
     transport: &'a Arc<AcpTransport>,
     cmd_tx: &'a mpsc::UnboundedSender<ActorCmd>,
     workspace: &'a Path,
+    store: &'a Arc<SqliteSessionStore>,
     active_session_id: &'a Arc<Mutex<Uuid>>,
     active_mode: &'a Arc<Mutex<TurnMode>>,
     active_cancel: &'a Arc<Mutex<Option<CancellationToken>>>,
@@ -874,6 +1286,44 @@ async fn handle_inbound_request(req: &RpcRequest, ctx: &DispatchCtx<'_>) -> bool
     match req.method.as_str() {
         "session/prompt" => {
             dispatch_prompt(req, ctx);
+            false
+        }
+        "session/new" => {
+            match handle_new_session(&req.params, ctx).await {
+                Ok(init) => {
+                    if let Some(id) = req.id.clone() {
+                        ctx.transport
+                            .send_response(&RpcResponse::ok(id, init.payload));
+                    }
+                    emit_available_commands_update(
+                        ctx.transport,
+                        &init.session_id,
+                        &init.available_commands,
+                    );
+                }
+                Err(err) => {
+                    send_optional_err(ctx.transport, req.id.clone(), err);
+                }
+            }
+            false
+        }
+        "session/load" => {
+            match handle_load_session(&req.params, ctx).await {
+                Ok(init) => {
+                    if let Some(id) = req.id.clone() {
+                        ctx.transport
+                            .send_response(&RpcResponse::ok(id, init.payload));
+                    }
+                    emit_available_commands_update(
+                        ctx.transport,
+                        &init.session_id,
+                        &init.available_commands,
+                    );
+                }
+                Err(err) => {
+                    send_optional_err(ctx.transport, req.id.clone(), err);
+                }
+            }
             false
         }
         "session/cancel" => {
@@ -1019,12 +1469,14 @@ async fn handle_sync_request(req: &RpcRequest, ctx: &DispatchCtx<'_>) -> Result<
                     "image": true,
                     "embeddedContext": true,
                 },
+                "sessionCapabilities": {
+                    "list": {},
+                },
             },
             "authMethods": [],
         })),
         "authenticate" => Ok(json!({})),
-        "session/new" => handle_new_session(&req.params, ctx).await,
-        "session/load" => handle_load_session(&req.params, ctx).await,
+        "session/list" => handle_list_sessions(&req.params, ctx),
         "session/set_mode" => handle_set_mode(&req.params, ctx),
         "session/set_model" => handle_set_model(&req.params, ctx).await,
         other => Err(RpcError::new(
@@ -1034,7 +1486,61 @@ async fn handle_sync_request(req: &RpcRequest, ctx: &DispatchCtx<'_>) -> Result<
     }
 }
 
-async fn handle_new_session(params: &Value, ctx: &DispatchCtx<'_>) -> Result<Value, RpcError> {
+fn handle_list_sessions(params: &Value, ctx: &DispatchCtx<'_>) -> Result<Value, RpcError> {
+    let parsed: ListSessionsParams = parse_params(params)?;
+    if let Some(raw_cwd) = parsed.cwd.as_deref() {
+        validate_acp_cwd(raw_cwd, ctx.workspace)?;
+    }
+    let limit = parsed.limit.unwrap_or(50).clamp(1, 200);
+    let offset = match parsed.cursor.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => raw.trim().parse::<usize>().map_err(|_| {
+            RpcError::new(
+                error_codes::INVALID_PARAMS,
+                format!("invalid pagination cursor '{raw}'"),
+            )
+        })?,
+        _ => 0,
+    };
+    let fetch_limit = offset.saturating_add(limit).saturating_add(1);
+    let workspace_str = ctx.workspace.to_string_lossy().into_owned();
+    let all = ctx
+        .store
+        .list_sessions(Some(&workspace_str), fetch_limit)
+        .map_err(|e| RpcError::new(error_codes::INTERNAL_ERROR, e.to_string()))?;
+
+    let page_slice = all.get(offset..).unwrap_or(&[]);
+    let has_more = page_slice.len() > limit;
+    let sessions: Vec<Value> = page_slice
+        .iter()
+        .take(limit)
+        .map(|s| {
+            json!({
+                "sessionId": s.id.to_string(),
+                "cwd": s.workspace_path,
+                "title": s.title,
+                "updatedAt": format_timestamp_ms(s.updated_at_ms),
+                "_meta": {
+                    "model": s.model,
+                    "createdAt": format_timestamp_ms(s.created_at_ms),
+                },
+            })
+        })
+        .collect();
+
+    let mut out = json!({ "sessions": sessions });
+    if has_more && let Some(obj) = out.as_object_mut() {
+        obj.insert(
+            "nextCursor".to_string(),
+            json!(offset.saturating_add(limit).to_string()),
+        );
+    }
+    Ok(out)
+}
+
+async fn handle_new_session(
+    params: &Value,
+    ctx: &DispatchCtx<'_>,
+) -> Result<SessionInitReply, RpcError> {
     let parsed: NewSessionParams = parse_params(params)?;
     if let Some(raw_cwd) = parsed.cwd.as_deref() {
         validate_acp_cwd(raw_cwd, ctx.workspace)?;
@@ -1055,7 +1561,10 @@ async fn handle_new_session(params: &Value, ctx: &DispatchCtx<'_>) -> Result<Val
         .map_err(|_| RpcError::new(error_codes::INTERNAL_ERROR, "ACP session actor closed"))?
 }
 
-async fn handle_load_session(params: &Value, ctx: &DispatchCtx<'_>) -> Result<Value, RpcError> {
+async fn handle_load_session(
+    params: &Value,
+    ctx: &DispatchCtx<'_>,
+) -> Result<SessionInitReply, RpcError> {
     let parsed: LoadSessionParams = parse_params(params)?;
     if let Some(raw_cwd) = parsed.cwd.as_deref() {
         validate_acp_cwd(raw_cwd, ctx.workspace)?;
@@ -1139,6 +1648,16 @@ async fn handle_set_model(params: &Value, ctx: &DispatchCtx<'_>) -> Result<Value
         .await
         .map_err(|_| RpcError::new(error_codes::INTERNAL_ERROR, "ACP session actor closed"))?;
     Ok(json!({}))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ListSessionsParams {
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1398,11 +1917,419 @@ fn acp_tool_kind(tool_name: &str) -> &'static str {
         "read" | "attach_image" | "load_skill" | "lsp" => "read",
         "write" | "edit" | "apply_patch" => "edit",
         "grep" | "glob" | "web_search" => "search",
-        "bash" | "run_background" | "task_output" | "task_stop" => "execute",
+        "bash" | "batch" | "run_background" | "task_output" | "task_stop" => "execute",
         "web_fetch" => "fetch",
         "todo" | "memory_save" | "memory_forget" | "task" | "tasks" => "think",
         _ => "other",
     }
+}
+
+fn builtin_acp_commands() -> Vec<AcpSlashCommand> {
+    vec![
+        AcpSlashCommand {
+            name: "init".to_string(),
+            description: "Inspect the workspace and create or update AGENTS.md".to_string(),
+            input_hint: None,
+        },
+        AcpSlashCommand {
+            name: "review".to_string(),
+            description: "Review git diff for bugs, security issues, and missing tests".to_string(),
+            input_hint: Some("[ref]".to_string()),
+        },
+        AcpSlashCommand {
+            name: "compact".to_string(),
+            description: "Compact older conversation history to free context".to_string(),
+            input_hint: None,
+        },
+        AcpSlashCommand {
+            name: "effort".to_string(),
+            description: "Set reasoning effort / thinking budget".to_string(),
+            input_hint: Some("off|low|medium|high|max".to_string()),
+        },
+        AcpSlashCommand {
+            name: "sandbox".to_string(),
+            description: "Set OS shell command sandbox mode".to_string(),
+            input_hint: Some("off|read-only|workspace-write|workspace-offline".to_string()),
+        },
+        AcpSlashCommand {
+            name: "plan".to_string(),
+            description: "Toggle read-only Plan mode".to_string(),
+            input_hint: None,
+        },
+        AcpSlashCommand {
+            name: "clear".to_string(),
+            description: "Start a fresh session".to_string(),
+            input_hint: None,
+        },
+        AcpSlashCommand {
+            name: "batch".to_string(),
+            description: "Fan out parallel subtasks across isolated git worktrees".to_string(),
+            input_hint: Some("<goal>".to_string()),
+        },
+        AcpSlashCommand {
+            name: "worktree".to_string(),
+            description: "List, diff, merge, or prune isolated git worktrees".to_string(),
+            input_hint: Some("list|diff|merge|prune".to_string()),
+        },
+    ]
+}
+
+fn collect_available_commands(
+    session: &AgentSession,
+    extra_commands: &[AcpSlashCommand],
+) -> Vec<AcpSlashCommand> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+
+    let mut push_unique = |cmd: AcpSlashCommand| {
+        let name = cmd.name.trim().trim_start_matches('/').to_string();
+        if name.is_empty() {
+            return;
+        }
+        if seen.insert(name.to_ascii_lowercase()) {
+            let description = if cmd.description.trim().is_empty() {
+                format!("Run /{name}")
+            } else {
+                cmd.description.trim().to_string()
+            };
+            let input_hint = cmd
+                .input_hint
+                .map(|h| h.trim().to_string())
+                .filter(|h| !h.is_empty());
+            out.push(AcpSlashCommand {
+                name,
+                description,
+                input_hint,
+            });
+        }
+    };
+
+    for cmd in builtin_acp_commands() {
+        push_unique(cmd);
+    }
+    for skill in &session.rules().skills {
+        push_unique(AcpSlashCommand {
+            name: skill.name.clone(),
+            description: skill.description.clone(),
+            input_hint: None,
+        });
+    }
+    for extra in extra_commands {
+        push_unique(extra.clone());
+    }
+    out
+}
+
+fn available_commands_to_json(commands: &[AcpSlashCommand]) -> Vec<Value> {
+    commands
+        .iter()
+        .map(|cmd| {
+            let mut item = json!({
+                "name": cmd.name,
+                "description": cmd.description,
+            });
+            if let Some(hint) = cmd.input_hint.as_deref()
+                && !hint.trim().is_empty()
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.insert("input".to_string(), json!({ "hint": hint }));
+            }
+            item
+        })
+        .collect()
+}
+
+fn emit_available_commands_update(
+    transport: &AcpTransport,
+    session_id: &str,
+    commands: &[AcpSlashCommand],
+) {
+    send_session_update(
+        transport,
+        session_id,
+        json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": available_commands_to_json(commands),
+        }),
+    );
+}
+
+fn parse_slash_command_invocation(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    let (name, args) = match rest.find(char::is_whitespace) {
+        Some(idx) => (&rest[..idx], rest[idx..].trim()),
+        None => (rest, ""),
+    };
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    Some((name, args))
+}
+
+fn handle_effort_slash(session: &mut AgentSession, args: &str) -> String {
+    let arg = args.split_whitespace().next().unwrap_or("");
+    if arg.is_empty() {
+        let current = session
+            .reasoning_effort()
+            .map_or("default", ReasoningEffort::as_str);
+        return format!(
+            "Current reasoning effort: {current}. Usage: /effort off|low|medium|high|max"
+        );
+    }
+    match arg.parse::<ReasoningEffort>() {
+        Ok(effort) => {
+            session.set_reasoning_effort(Some(effort));
+            format!("Reasoning effort set to {effort}.")
+        }
+        Err(_) => {
+            format!("Invalid reasoning effort '{arg}'. Usage: /effort off|low|medium|high|max")
+        }
+    }
+}
+
+fn handle_sandbox_slash(session: &mut AgentSession, args: &str) -> String {
+    let arg = args.split_whitespace().next().unwrap_or("");
+    if arg.is_empty() {
+        let cur = session.sandbox_mode();
+        let backend = detect_sandbox_backend(cur);
+        return format!(
+            "Current OS sandbox mode: {cur} (backend: {backend}). Usage: /sandbox off|read-only|workspace-write|workspace-offline"
+        );
+    }
+    match arg.parse::<SandboxMode>() {
+        Ok(mode) => {
+            session.set_sandbox_mode(mode);
+            let backend = detect_sandbox_backend(mode);
+            format!("OS sandbox mode set to {mode} (backend: {backend}).")
+        }
+        Err(_) => format!(
+            "Invalid sandbox mode '{arg}'. Usage: /sandbox off|read-only|workspace-write|workspace-offline"
+        ),
+    }
+}
+
+async fn handle_worktree_slash(workspace: &Path, args: &str) -> String {
+    let parts: Vec<String> = args.split_whitespace().map(ToString::to_string).collect();
+    let ws = workspace.to_path_buf();
+    tokio::task::spawn_blocking(move || run_worktree_slash_blocking(&ws, &parts))
+        .await
+        .unwrap_or_else(|e| format!("Worktree command failed: {e}"))
+}
+
+fn run_worktree_slash_blocking(workspace: &Path, parts: &[String]) -> String {
+    match parts.first().map(String::as_str) {
+        None | Some("list" | "ls") => match crate::worktree::list_worktrees(workspace) {
+            Ok(entries) if entries.is_empty() => "No git worktrees found.".to_string(),
+            Ok(entries) => {
+                let mut out = format!("Git worktrees ({}):\n", entries.len());
+                for entry in entries {
+                    let branch = entry.branch.as_deref().unwrap_or("(detached)");
+                    let tag = if entry.is_main {
+                        " [main]"
+                    } else if entry.is_perturn {
+                        " [perturn]"
+                    } else {
+                        ""
+                    };
+                    let _ = writeln!(
+                        out,
+                        "- `{branch}`{tag} ({} dirty) — {}",
+                        entry.dirty_files,
+                        entry.path.display()
+                    );
+                }
+                out.trim_end().to_string()
+            }
+            Err(err) => format!("Failed to list worktrees: {err}"),
+        },
+        Some("prune") => {
+            let include_dirty = parts
+                .iter()
+                .skip(1)
+                .any(|a| a == "--all" || a == "--force");
+            match crate::worktree::prune_perturn_worktrees(workspace, include_dirty) {
+                Ok(removed) if removed.is_empty() => {
+                    "No eligible perturn/wt-* worktrees to prune.".to_string()
+                }
+                Ok(removed) => format!(
+                    "Pruned {} worktree(s): {}",
+                    removed.len(),
+                    removed.join(", ")
+                ),
+                Err(err) => format!("Failed to prune worktrees: {err}"),
+            }
+        }
+        Some("diff") => {
+            let Some(target) = parts.get(1) else {
+                return "Usage: /worktree diff <branch-or-name>".to_string();
+            };
+            match crate::worktree::resolve_worktree_target(workspace, target)
+                .and_then(|wt| crate::worktree::diff_worktree_full(&wt))
+            {
+                Ok(diff) if diff.trim().is_empty() => {
+                    format!("No changes in worktree '{target}'.")
+                }
+                Ok(diff) => diff,
+                Err(err) => format!("Worktree diff failed: {err}"),
+            }
+        }
+        Some("merge") => {
+            let Some(target) = parts.get(1) else {
+                return "Usage: /worktree merge <branch-or-name> [--remove]".to_string();
+            };
+            let remove = parts.iter().skip(2).any(|a| a == "--remove" || a == "-r");
+            match crate::worktree::resolve_worktree_target(workspace, target) {
+                Ok(wt) => match crate::worktree::merge_worktree_into_main(&wt) {
+                    Ok(mut msg) => {
+                        if remove {
+                            match crate::worktree::remove_worktree(&wt) {
+                                Ok(()) => msg.push_str(" Removed temporary worktree."),
+                                Err(err) => {
+                                    let _ = write!(msg, " (cleanup warning: {err})");
+                                }
+                            }
+                        }
+                        msg
+                    }
+                    Err(err) => format!("Worktree merge failed: {err}"),
+                },
+                Err(err) => format!("Worktree merge failed: {err}"),
+            }
+        }
+        Some("remove" | "rm" | "delete") => {
+            let Some(target) = parts.get(1) else {
+                return "Usage: /worktree remove <branch-or-name>".to_string();
+            };
+            match crate::worktree::resolve_worktree_target(workspace, target)
+                .and_then(|wt| crate::worktree::remove_worktree(&wt).map(|()| wt.branch))
+            {
+                Ok(branch) => format!("Removed worktree '{branch}'."),
+                Err(err) => format!("Worktree remove failed: {err}"),
+            }
+        }
+        _ => "Usage: /worktree [list | diff <name> | merge <name> [--remove] | remove <name> | prune [--all]]".to_string(),
+    }
+}
+
+fn build_diff_content_blocks(file_diff: &FileDiff) -> Vec<Value> {
+    let mut blocks = Vec::with_capacity(2);
+    if !file_diff.truncated
+        && let Some((old_text, new_text)) = reconstruct_diff_texts(&file_diff.unified_diff)
+    {
+        blocks.push(json!({
+            "type": "diff",
+            "path": file_diff.path,
+            "oldText": old_text,
+            "newText": new_text,
+        }));
+    }
+    blocks.push(json!({
+        "type": "content",
+        "content": { "type": "text", "text": file_diff.unified_diff }
+    }));
+    blocks
+}
+
+fn reconstruct_diff_texts(unified_diff: &str) -> Option<(Option<String>, String)> {
+    let mut hunk_count = 0usize;
+    let mut in_hunk = false;
+    let mut old_lines: Vec<&str> = Vec::new();
+    let mut new_lines: Vec<&str> = Vec::new();
+
+    for line in unified_diff.lines() {
+        if line.starts_with("@@ ") {
+            hunk_count += 1;
+            if hunk_count > 1 {
+                return None;
+            }
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(' ') {
+            old_lines.push(rest);
+            new_lines.push(rest);
+        } else if let Some(rest) = line.strip_prefix('-') {
+            old_lines.push(rest);
+        } else if let Some(rest) = line.strip_prefix('+') {
+            new_lines.push(rest);
+        }
+    }
+
+    if hunk_count != 1 || (old_lines.is_empty() && new_lines.is_empty()) {
+        return None;
+    }
+    let old_text = if old_lines.is_empty() {
+        None
+    } else {
+        Some(old_lines.join("\n"))
+    };
+    Some((old_text, new_lines.join("\n")))
+}
+
+fn extract_todo_plan_entries_from_store(
+    store: &SqliteSessionStore,
+    session_id: Uuid,
+    tool_use_id: &str,
+) -> Option<Vec<Value>> {
+    let entries = store.list_entries(session_id, None, None).ok()?;
+    for entry in entries.iter().rev() {
+        for block in &entry.message.content {
+            if let ContentBlock::ToolUse { id, name, input } = block
+                && id == tool_use_id
+                && name == "todo"
+                && input.get("action").and_then(Value::as_str) == Some("write")
+            {
+                return input.get("items").and_then(parse_plan_entries_from_value);
+            }
+        }
+    }
+    None
+}
+
+fn parse_plan_entries_from_str(raw: &str) -> Option<Vec<Value>> {
+    let val: Value = serde_json::from_str(raw.trim()).ok()?;
+    parse_plan_entries_from_value(&val)
+}
+
+fn parse_plan_entries_from_value(val: &Value) -> Option<Vec<Value>> {
+    let arr = val
+        .as_array()
+        .or_else(|| val.get("items").and_then(Value::as_array))?;
+    let mut entries = Vec::with_capacity(arr.len());
+    for item in arr {
+        let content = item.get("content").and_then(Value::as_str)?.trim();
+        if content.is_empty() {
+            continue;
+        }
+        let raw_status = item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("pending");
+        let status = match raw_status.trim().to_ascii_lowercase().as_str() {
+            "done" | "completed" => "completed",
+            "in_progress" | "in-progress" | "running" => "in_progress",
+            _ => "pending",
+        };
+        let priority = item
+            .get("priority")
+            .and_then(Value::as_str)
+            .filter(|p| matches!(*p, "low" | "medium" | "high"))
+            .unwrap_or("medium");
+        entries.push(json!({
+            "content": content,
+            "priority": priority,
+            "status": status,
+        }));
+    }
+    Some(entries)
+}
+
+fn format_timestamp_ms(ms: i64) -> String {
+    DateTime::from_timestamp_millis(ms).map_or_else(|| ms.to_string(), |dt| dt.to_rfc3339())
 }
 
 fn parse_acp_prompt_blocks(items: &[Value]) -> Vec<ContentBlock> {
@@ -1668,11 +2595,15 @@ mod tests {
         step: AtomicUsize,
         mode: MockLlmMode,
         observed_messages: Mutex<Vec<Message>>,
+        observed_effort: Mutex<Option<ReasoningEffort>>,
+        observed_calls: AtomicUsize,
     }
 
     enum MockLlmMode {
         /// Step 0: thinking + mutating `write` tool call; Step 1: streamed final answer.
         WriteThenReply,
+        /// Step 0: `todo` write tool call; Step 1: final answer.
+        TodoTool,
         /// Always replies with a short text message.
         SimpleReply(&'static str),
     }
@@ -1683,6 +2614,18 @@ mod tests {
                 step: AtomicUsize::new(0),
                 mode: MockLlmMode::WriteThenReply,
                 observed_messages: Mutex::new(Vec::new()),
+                observed_effort: Mutex::new(None),
+                observed_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn todo_then_reply() -> Self {
+            Self {
+                step: AtomicUsize::new(0),
+                mode: MockLlmMode::TodoTool,
+                observed_messages: Mutex::new(Vec::new()),
+                observed_effort: Mutex::new(None),
+                observed_calls: AtomicUsize::new(0),
             }
         }
 
@@ -1691,6 +2634,8 @@ mod tests {
                 step: AtomicUsize::new(0),
                 mode: MockLlmMode::SimpleReply(reply),
                 observed_messages: Mutex::new(Vec::new()),
+                observed_effort: Mutex::new(None),
+                observed_calls: AtomicUsize::new(0),
             }
         }
     }
@@ -1701,8 +2646,12 @@ mod tests {
             &self,
             req: &LlmRequest,
         ) -> Result<mpsc::Receiver<Result<StreamEvent, LlmError>>, LlmError> {
+            self.observed_calls.fetch_add(1, Ordering::SeqCst);
             if let Ok(mut guard) = self.observed_messages.lock() {
                 guard.clone_from(&req.messages);
+            }
+            if let Ok(mut guard) = self.observed_effort.lock() {
+                *guard = req.reasoning_effort;
             }
             let n = self.step.fetch_add(1, Ordering::SeqCst);
             let (tx, rx) = mpsc::channel(16);
@@ -1746,6 +2695,37 @@ mod tests {
                                 output_tokens: 8,
                                 ..TokenUsage::default()
                             })))
+                            .await;
+                        let _ = tx
+                            .send(Ok(StreamEvent::Done {
+                                stop_reason: "stop".to_string(),
+                            }))
+                            .await;
+                    }
+                }
+                MockLlmMode::TodoTool => {
+                    if n == 0 {
+                        let _ = tx
+                            .send(Ok(StreamEvent::ToolCallStart {
+                                id: "tc_todo_1".to_string(),
+                                name: "todo".to_string(),
+                            }))
+                            .await;
+                        let _ = tx
+                            .send(Ok(StreamEvent::ToolCallArgsDelta {
+                                id: "tc_todo_1".to_string(),
+                                delta: r#"{"action":"write","items":[{"id":"1","content":"Audit module","status":"done"},{"id":"2","content":"Write tests","status":"in_progress"},{"id":"3","content":"Run clippy","status":"pending"}]}"#
+                                    .to_string(),
+                            }))
+                            .await;
+                        let _ = tx
+                            .send(Ok(StreamEvent::Done {
+                                stop_reason: "tool_calls".to_string(),
+                            }))
+                            .await;
+                    } else {
+                        let _ = tx
+                            .send(Ok(StreamEvent::TextDelta("Plan updated.".to_string())))
                             .await;
                         let _ = tx
                             .send(Ok(StreamEvent::Done {
@@ -1912,6 +2892,20 @@ mod tests {
         assert!(available_models.contains(&"anthropic/claude-sonnet-4"));
         assert!(available_models.contains(&"openai/gpt-5"));
 
+        // available_commands_update is emitted immediately after session/new succeeds.
+        let cmds_note = read_frame(&mut client_lines).await;
+        assert_eq!(cmds_note["method"], "session/update");
+        assert_eq!(cmds_note["params"]["sessionId"], sid);
+        assert_eq!(
+            cmds_note["params"]["update"]["sessionUpdate"],
+            "available_commands_update"
+        );
+        assert!(
+            cmds_note["params"]["update"]["availableCommands"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        );
+
         // 4. session/set_mode emits current_mode_update then {}
         send_frame(
             &mut client_w,
@@ -1977,6 +2971,11 @@ mod tests {
             refreshed["result"]["models"]["currentModelId"],
             "anthropic/claude-opus-4"
         );
+        let refreshed_cmds = read_frame(&mut client_lines).await;
+        assert_eq!(
+            refreshed_cmds["params"]["update"]["sessionUpdate"],
+            "available_commands_update"
+        );
 
         // 6. shutdown
         send_frame(
@@ -2013,6 +3012,11 @@ mod tests {
             .as_str()
             .expect("sessionId")
             .to_string();
+        let cmds_note = read_frame(&mut client_lines).await;
+        assert_eq!(
+            cmds_note["params"]["update"]["sessionUpdate"],
+            "available_commands_update"
+        );
 
         // Send multimodal ACP prompt (text + image + embedded resource + resource_link)
         send_frame(
@@ -2110,7 +3114,21 @@ mod tests {
                             saw_tool_update = true;
                             assert_eq!(upd["toolCallId"], "tc_write_1");
                             assert_eq!(upd["status"], "completed");
-                            assert!(upd["content"].is_array());
+                            let content_arr = upd["content"].as_array().expect("content array");
+                            assert!(
+                                content_arr.iter().any(|b| b["type"] == "diff"
+                                    && b["path"] == "hello.txt"
+                                    && b["newText"] == "hello from acp"),
+                                "expected structured diff block in {content_arr:?}"
+                            );
+                            assert!(
+                                content_arr.iter().any(|b| b["type"] == "content"),
+                                "expected unified diff text content block"
+                            );
+                            assert_eq!(upd["locations"][0]["path"], "hello.txt");
+                            assert_eq!(upd["rawOutput"]["addedLines"], 1);
+                            assert_eq!(upd["rawOutput"]["removedLines"], 0);
+                            assert!(upd["rawOutput"]["durationMs"].is_u64());
                         }
                         _ => {}
                     }
@@ -2174,6 +3192,7 @@ mod tests {
             .as_str()
             .expect("session_a")
             .to_string();
+        let _ = read_frame(&mut client_lines).await; // available_commands_update
 
         send_frame(
             &mut client_w,
@@ -2206,6 +3225,7 @@ mod tests {
             .as_str()
             .expect("session_b")
             .to_string();
+        let _ = read_frame(&mut client_lines).await; // available_commands_update
         assert_ne!(session_a, session_b);
 
         // Load Session A back and verify replay updates arrive BEFORE the session/load response
@@ -2249,6 +3269,15 @@ mod tests {
         }
         assert_eq!(replayed_user, vec!["Hi session A"]);
         assert_eq!(replayed_agent, vec!["Hello from session A."]);
+
+        // available_commands_update arrives immediately after session/load succeeds.
+        let load_cmds = read_frame(&mut client_lines).await;
+        assert_eq!(load_cmds["method"], "session/update");
+        assert_eq!(load_cmds["params"]["sessionId"], session_a);
+        assert_eq!(
+            load_cmds["params"]["update"]["sessionUpdate"],
+            "available_commands_update"
+        );
 
         // Loading an unknown UUID returns SESSION_NOT_FOUND
         send_frame(
@@ -2294,6 +3323,7 @@ mod tests {
             .as_str()
             .expect("sid")
             .to_string();
+        let _ = read_frame(&mut client_lines).await; // available_commands_update
 
         send_frame(
             &mut client_w,
@@ -2337,6 +3367,593 @@ mod tests {
         assert!(sent_cancel);
         assert_eq!(stop_reason, "cancelled");
         assert!(!dir.path().join("hello.txt").exists());
+
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": {}}),
+        )
+        .await;
+        let _ = read_frame(&mut client_lines).await;
+        server_task.await.expect("join").expect("acp ok");
+    }
+
+    #[test]
+    fn acp_tool_kind_maps_batch_to_execute() {
+        assert_eq!(acp_tool_kind("batch"), "execute");
+        assert_eq!(acp_tool_kind("bash"), "execute");
+        assert_eq!(acp_tool_kind("write"), "edit");
+        assert_eq!(acp_tool_kind("todo"), "think");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn acp_available_commands_includes_builtins_skills_and_custom_commands() {
+        let dir = tempdir().expect("workspace");
+        let skill_dir = dir
+            .path()
+            .join(".perturn")
+            .join("skills")
+            .join("rust-audit");
+        std::fs::create_dir_all(&skill_dir).expect("mkdir skill");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: rust-audit\ndescription: Audit Rust crates for unsafe and lints\n---\nCheck unsafe_code and clippy.\n",
+        )
+        .expect("write skill");
+
+        let store = Arc::new(SqliteSessionStore::open_in_memory().expect("db"));
+        let llm: Arc<dyn LlmProvider> = Arc::new(MockAcpLlm::simple("ok"));
+        let session = open_test_session(dir.path(), llm, ApprovalPolicy::FullAuto, store);
+
+        let custom = vec![
+            AcpSlashCommand {
+                name: "/deploy".to_string(),
+                description: "Deploy project artifact".to_string(),
+                input_hint: Some("<env>".to_string()),
+            },
+            // Duplicate of built-in `review` (different case) must be deduplicated.
+            AcpSlashCommand {
+                name: "Review".to_string(),
+                description: "Duplicate review".to_string(),
+                input_hint: None,
+            },
+        ];
+
+        let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+        let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(
+            AcpServer::new(session)
+                .with_commands(custom)
+                .run_streams(server_r, server_w),
+        );
+        let mut client_lines = BufReader::new(client_r).lines();
+
+        // session/new emits available_commands_update right after the response.
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}}),
+        )
+        .await;
+        let new_resp = read_frame(&mut client_lines).await;
+        let sid = new_resp["result"]["sessionId"]
+            .as_str()
+            .expect("sid")
+            .to_string();
+
+        let cmds_note = read_frame(&mut client_lines).await;
+        assert_eq!(cmds_note["method"], "session/update");
+        assert_eq!(cmds_note["params"]["sessionId"], sid);
+        assert_eq!(
+            cmds_note["params"]["update"]["sessionUpdate"],
+            "available_commands_update"
+        );
+        let cmds = cmds_note["params"]["update"]["availableCommands"]
+            .as_array()
+            .expect("availableCommands array");
+
+        let names: Vec<&str> = cmds
+            .iter()
+            .filter_map(|c| c.get("name").and_then(Value::as_str))
+            .collect();
+        for expected in [
+            "init",
+            "review",
+            "compact",
+            "effort",
+            "sandbox",
+            "plan",
+            "clear",
+            "batch",
+            "worktree",
+            "rust-audit",
+            "deploy",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "expected command '{expected}' in {names:?}"
+            );
+        }
+        assert_eq!(
+            names
+                .iter()
+                .filter(|n| n.eq_ignore_ascii_case("review"))
+                .count(),
+            1,
+            "duplicate command names should be deduplicated"
+        );
+
+        let deploy_cmd = cmds
+            .iter()
+            .find(|c| c["name"] == "deploy")
+            .expect("deploy cmd");
+        assert_eq!(deploy_cmd["description"], "Deploy project artifact");
+        assert_eq!(deploy_cmd["input"]["hint"], "<env>");
+
+        let effort_cmd = cmds
+            .iter()
+            .find(|c| c["name"] == "effort")
+            .expect("effort cmd");
+        assert_eq!(effort_cmd["input"]["hint"], "off|low|medium|high|max");
+
+        // session/load also emits available_commands_update immediately after succeeding.
+        send_frame(
+            &mut client_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/load",
+                "params": { "sessionId": sid }
+            }),
+        )
+        .await;
+        let load_resp = read_frame(&mut client_lines).await;
+        assert_eq!(load_resp["id"], 2);
+        let load_cmds = read_frame(&mut client_lines).await;
+        assert_eq!(load_cmds["method"], "session/update");
+        assert_eq!(
+            load_cmds["params"]["update"]["sessionUpdate"],
+            "available_commands_update"
+        );
+        let load_names: Vec<&str> = load_cmds["params"]["update"]["availableCommands"]
+            .as_array()
+            .expect("load commands")
+            .iter()
+            .filter_map(|c| c.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(load_names.contains(&"rust-audit"));
+        assert!(load_names.contains(&"deploy"));
+
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": {}}),
+        )
+        .await;
+        let _ = read_frame(&mut client_lines).await;
+        server_task.await.expect("join").expect("acp ok");
+    }
+
+    async fn run_prompt_collect(
+        client_w: &mut tokio::io::DuplexStream,
+        client_lines: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+        req_id: u64,
+        session_id: &str,
+        text: &str,
+    ) -> (String, Vec<Value>, String) {
+        send_frame(
+            client_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": [{ "type": "text", "text": text }]
+                }
+            }),
+        )
+        .await;
+
+        let mut updates = Vec::new();
+        let mut reply_text = String::new();
+        let stop_reason = loop {
+            let msg = read_frame(client_lines).await;
+            if msg.get("id") == Some(&json!(req_id)) {
+                break msg["result"]["stopReason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+            }
+            if msg.get("method").and_then(Value::as_str) == Some("session/update") {
+                let upd = msg["params"]["update"].clone();
+                if upd["sessionUpdate"] == "agent_message_chunk"
+                    && let Some(t) = upd["content"]["text"].as_str()
+                {
+                    reply_text.push_str(t);
+                }
+                updates.push(upd);
+            }
+        };
+        (stop_reason, updates, reply_text)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn acp_in_session_slash_commands_and_skill_expansion() {
+        let dir = tempdir().expect("workspace");
+        let skill_dir = dir
+            .path()
+            .join(".perturn")
+            .join("skills")
+            .join("rust-check");
+        std::fs::create_dir_all(&skill_dir).expect("mkdir skill");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: rust-check\ndescription: Verify Rust invariants\n---\nAlways inspect clippy and unsafe.\n",
+        )
+        .expect("write skill");
+
+        let store = Arc::new(SqliteSessionStore::open_in_memory().expect("db"));
+        let mock_llm = Arc::new(MockAcpLlm::simple("Skill executed."));
+        let llm: Arc<dyn LlmProvider> = Arc::clone(&mock_llm) as Arc<dyn LlmProvider>;
+        let session = open_test_session(dir.path(), llm, ApprovalPolicy::FullAuto, store);
+
+        let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+        let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(run_acp_streams(session, server_r, server_w));
+        let mut client_lines = BufReader::new(client_r).lines();
+
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}}),
+        )
+        .await;
+        let sid = read_frame(&mut client_lines).await["result"]["sessionId"]
+            .as_str()
+            .expect("sid")
+            .to_string();
+        let _ = read_frame(&mut client_lines).await; // available_commands_update
+
+        // 1. /effort high (local state, no LLM call)
+        let (stop, _, reply) =
+            run_prompt_collect(&mut client_w, &mut client_lines, 2, &sid, "/effort high").await;
+        assert_eq!(stop, "end_turn");
+        assert!(
+            reply.contains("Reasoning effort set to high"),
+            "reply={reply}"
+        );
+        assert_eq!(mock_llm.observed_calls.load(Ordering::SeqCst), 0);
+
+        // 2. /sandbox workspace-offline (local state, no LLM call)
+        let (stop, _, reply) = run_prompt_collect(
+            &mut client_w,
+            &mut client_lines,
+            3,
+            &sid,
+            "/sandbox workspace-offline",
+        )
+        .await;
+        assert_eq!(stop, "end_turn");
+        assert!(
+            reply.contains("OS sandbox mode set to workspace-offline"),
+            "reply={reply}"
+        );
+        assert_eq!(mock_llm.observed_calls.load(Ordering::SeqCst), 0);
+
+        // 3. /plan toggles into plan mode with current_mode_update, then back to agent
+        let (stop, updates, reply) =
+            run_prompt_collect(&mut client_w, &mut client_lines, 4, &sid, "/plan").await;
+        assert_eq!(stop, "end_turn");
+        assert!(reply.contains("plan"), "reply={reply}");
+        assert!(updates.iter().any(|u| {
+            u["sessionUpdate"] == "current_mode_update" && u["currentModeId"] == "plan"
+        }));
+        let (stop, updates, reply) =
+            run_prompt_collect(&mut client_w, &mut client_lines, 5, &sid, "/plan").await;
+        assert_eq!(stop, "end_turn");
+        assert!(reply.contains("agent"), "reply={reply}");
+        assert!(updates.iter().any(|u| {
+            u["sessionUpdate"] == "current_mode_update" && u["currentModeId"] == "agent"
+        }));
+        assert_eq!(mock_llm.observed_calls.load(Ordering::SeqCst), 0);
+
+        // 4. /compact on short history handles locally without invoking LLM
+        let (stop, _, reply) =
+            run_prompt_collect(&mut client_w, &mut client_lines, 6, &sid, "/compact").await;
+        assert_eq!(stop, "end_turn");
+        assert!(reply.contains("already compact"), "reply={reply}");
+        assert_eq!(mock_llm.observed_calls.load(Ordering::SeqCst), 0);
+
+        // 5. /clear starts a fresh session locally without invoking LLM
+        let (stop, _, reply) =
+            run_prompt_collect(&mut client_w, &mut client_lines, 7, &sid, "/clear").await;
+        assert_eq!(stop, "end_turn");
+        assert!(reply.contains("Started fresh session #"), "reply={reply}");
+        assert_eq!(mock_llm.observed_calls.load(Ordering::SeqCst), 0);
+
+        // 6. /<skill> [args] expands SKILL.md body and runs an LLM turn with effort=high!
+        let (stop, _, reply) = run_prompt_collect(
+            &mut client_w,
+            &mut client_lines,
+            8,
+            "",
+            "/rust-check review acp.rs",
+        )
+        .await;
+        assert_eq!(stop, "end_turn");
+        assert_eq!(reply, "Skill executed.");
+        assert_eq!(mock_llm.observed_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *mock_llm.observed_effort.lock().expect("effort"),
+            Some(ReasoningEffort::High)
+        );
+        let observed = mock_llm.observed_messages.lock().expect("messages").clone();
+        let prompt_text = observed
+            .iter()
+            .find(|m| m.role == Role::User)
+            .and_then(|m| m.content.first())
+            .and_then(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("expanded user prompt");
+        assert!(
+            prompt_text.contains("Always inspect clippy and unsafe."),
+            "expected skill body in prompt: {prompt_text}"
+        );
+        assert!(
+            prompt_text.contains("User request: review acp.rs"),
+            "expected user args in prompt: {prompt_text}"
+        );
+
+        // 7. /review main expands to git diff review prompt
+        let (stop, _, _) =
+            run_prompt_collect(&mut client_w, &mut client_lines, 9, "", "/review main").await;
+        assert_eq!(stop, "end_turn");
+        let observed = mock_llm.observed_messages.lock().expect("messages").clone();
+        let last_user_text = observed
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .and_then(|m| m.content.first())
+            .and_then(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("review prompt");
+        assert!(last_user_text.contains("git diff main...HEAD"));
+
+        // 8. /batch <goal> expands to batch worktree prompt
+        let (stop, _, _) = run_prompt_collect(
+            &mut client_w,
+            &mut client_lines,
+            10,
+            "",
+            "/batch migrate logging across crates",
+        )
+        .await;
+        assert_eq!(stop, "end_turn");
+        let observed = mock_llm.observed_messages.lock().expect("messages").clone();
+        let batch_user_text = observed
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .and_then(|m| m.content.first())
+            .and_then(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("batch prompt");
+        assert!(batch_user_text.contains("`batch` tool"));
+        assert!(batch_user_text.contains("migrate logging across crates"));
+
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 11, "method": "shutdown", "params": {}}),
+        )
+        .await;
+        let _ = read_frame(&mut client_lines).await;
+        server_task.await.expect("join").expect("acp ok");
+    }
+
+    #[tokio::test]
+    async fn acp_session_list_returns_workspace_sessions() {
+        let dir = tempdir().expect("workspace");
+        let store = Arc::new(SqliteSessionStore::open_in_memory().expect("db"));
+        let llm: Arc<dyn LlmProvider> = Arc::new(MockAcpLlm::simple("Done."));
+        let session = open_test_session(dir.path(), llm, ApprovalPolicy::FullAuto, store);
+
+        let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+        let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(run_acp_streams(session, server_r, server_w));
+        let mut client_lines = BufReader::new(client_r).lines();
+
+        // initialize advertises sessionCapabilities.list
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        )
+        .await;
+        let init = read_frame(&mut client_lines).await;
+        assert!(init["result"]["agentCapabilities"]["sessionCapabilities"]["list"].is_object());
+
+        // Create two sessions
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {}}),
+        )
+        .await;
+        let sid_a = read_frame(&mut client_lines).await["result"]["sessionId"]
+            .as_str()
+            .expect("sid_a")
+            .to_string();
+        let _ = read_frame(&mut client_lines).await;
+
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "session/new", "params": {}}),
+        )
+        .await;
+        let sid_b = read_frame(&mut client_lines).await["result"]["sessionId"]
+            .as_str()
+            .expect("sid_b")
+            .to_string();
+        let _ = read_frame(&mut client_lines).await;
+
+        // session/list returns persisted workspace sessions with pagination support
+        send_frame(
+            &mut client_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/list",
+                "params": { "cwd": dir.path().to_string_lossy(), "limit": 2 }
+            }),
+        )
+        .await;
+        let list_resp = read_frame(&mut client_lines).await;
+        assert_eq!(list_resp["id"], 4);
+        let sessions = list_resp["result"]["sessions"]
+            .as_array()
+            .expect("sessions array");
+        assert_eq!(sessions.len(), 2);
+        let listed_ids: Vec<&str> = sessions
+            .iter()
+            .filter_map(|s| s.get("sessionId").and_then(Value::as_str))
+            .collect();
+        assert!(listed_ids.contains(&sid_a.as_str()) || listed_ids.contains(&sid_b.as_str()));
+        assert!(sessions[0]["updatedAt"].is_string());
+        assert!(list_resp["result"]["nextCursor"].is_string());
+
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 5, "method": "shutdown", "params": {}}),
+        )
+        .await;
+        let _ = read_frame(&mut client_lines).await;
+        server_task.await.expect("join").expect("acp ok");
+    }
+
+    #[tokio::test]
+    async fn acp_subagent_progress_and_batch_worktree_forwarding() {
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let transport = AcpTransport::new(out_tx);
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
+
+        let _ = ev_tx.send(AgentEvent::SubagentProgress {
+            subagent_id: "batch:111".to_string(),
+            label: "wt:demo".to_string(),
+            status: SubagentStatus::Starting,
+            detail: "creating worktree".to_string(),
+        });
+        let _ = ev_tx.send(AgentEvent::SubagentProgress {
+            subagent_id: "batch:111".to_string(),
+            label: "wt:demo".to_string(),
+            status: SubagentStatus::Running,
+            detail: "running tests".to_string(),
+        });
+        let _ = ev_tx.send(AgentEvent::SubagentProgress {
+            subagent_id: "batch:111".to_string(),
+            label: "wt:demo".to_string(),
+            status: SubagentStatus::Done,
+            detail: "1 file changed".to_string(),
+        });
+        let _ = ev_tx.send(AgentEvent::SubagentProgress {
+            subagent_id: "subagent:222".to_string(),
+            label: "research".to_string(),
+            status: SubagentStatus::Error,
+            detail: "worker timed out".to_string(),
+        });
+        drop(ev_tx);
+
+        let aborted = forward_turn_events(ev_rx, &transport, "sess-1", None).await;
+        assert!(!aborted);
+        transport.close();
+
+        let mut updates = Vec::new();
+        while let Some(line) = out_rx.recv().await {
+            let v: Value = serde_json::from_str(&line).expect("json");
+            updates.push(v["params"]["update"].clone());
+        }
+
+        // wt:demo -> tool_call (kind=execute) + 3 tool_call_updates (in_progress, in_progress, completed)
+        assert_eq!(updates[0]["sessionUpdate"], "tool_call");
+        assert_eq!(updates[0]["toolCallId"], "subagent:batch:111");
+        assert_eq!(updates[0]["title"], "wt:demo");
+        assert_eq!(updates[0]["kind"], "execute");
+        assert_eq!(updates[0]["status"], "in_progress");
+
+        assert_eq!(updates[1]["sessionUpdate"], "tool_call_update");
+        assert_eq!(updates[1]["toolCallId"], "subagent:batch:111");
+        assert_eq!(updates[1]["status"], "in_progress");
+        assert_eq!(
+            updates[1]["content"][0]["content"]["text"],
+            "creating worktree"
+        );
+
+        assert_eq!(updates[2]["sessionUpdate"], "tool_call_update");
+        assert_eq!(updates[2]["status"], "in_progress");
+        assert_eq!(updates[2]["content"][0]["content"]["text"], "running tests");
+
+        assert_eq!(updates[3]["sessionUpdate"], "tool_call_update");
+        assert_eq!(updates[3]["status"], "completed");
+        assert_eq!(
+            updates[3]["content"][0]["content"]["text"],
+            "1 file changed"
+        );
+
+        // research subagent -> tool_call (kind=think, no double subagent: prefix) + failed update
+        assert_eq!(updates[4]["sessionUpdate"], "tool_call");
+        assert_eq!(updates[4]["toolCallId"], "subagent:222");
+        assert_eq!(updates[4]["kind"], "think");
+        assert_eq!(updates[5]["sessionUpdate"], "tool_call_update");
+        assert_eq!(updates[5]["toolCallId"], "subagent:222");
+        assert_eq!(updates[5]["status"], "failed");
+        assert_eq!(
+            updates[5]["content"][0]["content"]["text"],
+            "worker timed out"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_todo_tool_emits_live_plan_update() {
+        let dir = tempdir().expect("workspace");
+        let store = Arc::new(SqliteSessionStore::open_in_memory().expect("db"));
+        let llm: Arc<dyn LlmProvider> = Arc::new(MockAcpLlm::todo_then_reply());
+        let session = open_test_session(dir.path(), llm, ApprovalPolicy::FullAuto, store);
+
+        let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+        let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(run_acp_streams(session, server_r, server_w));
+        let mut client_lines = BufReader::new(client_r).lines();
+
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}}),
+        )
+        .await;
+        let sid = read_frame(&mut client_lines).await["result"]["sessionId"]
+            .as_str()
+            .expect("sid")
+            .to_string();
+        let _ = read_frame(&mut client_lines).await; // available_commands_update
+
+        let (stop, updates, reply) =
+            run_prompt_collect(&mut client_w, &mut client_lines, 2, &sid, "Track my plan").await;
+        assert_eq!(stop, "end_turn");
+        assert_eq!(reply, "Plan updated.");
+
+        let plan_upd = updates
+            .iter()
+            .find(|u| u["sessionUpdate"] == "plan")
+            .expect("expected live plan sessionUpdate");
+        let entries = plan_upd["entries"].as_array().expect("plan entries");
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["content"], "Audit module");
+        assert_eq!(entries[0]["status"], "completed");
+        assert_eq!(entries[1]["content"], "Write tests");
+        assert_eq!(entries[1]["status"], "in_progress");
+        assert_eq!(entries[2]["content"], "Run clippy");
+        assert_eq!(entries[2]["status"], "pending");
 
         send_frame(
             &mut client_w,

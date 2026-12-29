@@ -14,7 +14,7 @@ curl -fsSL https://raw.githubusercontent.com/Perturn/perturn-cli/main/install.sh
 
 - Installs to `~/.local/bin/perturn` by default (override with `PERTURN_INSTALL_DIR`).
 - Verifies the archive against the release's `SHA256SUMS.txt` before extracting.
-- Pin a specific version with `PERTURN_VERSION=v0.4.0`.
+- Pin a specific version with `PERTURN_VERSION=v0.5.0`.
 
 ### Windows (PowerShell)
 
@@ -98,6 +98,7 @@ perturn [OPTIONS] [COMMAND]
 | `--max-turns <N>` | — | config default (`64`) | Maximum tool-call steps per turn (useful as a guard in headless/CI runs). |
 | `--max-budget-usd <USD>` | — | unlimited | Abort a headless run if reported USD spend exceeds this cap. |
 | `--output-schema <PATH>` | — | — | Path to a JSON Schema file enforcing structured JSON output in headless mode. |
+| `--transcript-out <PATH>` | — | — | Write a structured JSON transcript file (directly compatible with `perturn eval --transcript`) at the end of a headless run. |
 | `--resume <UUID>` | — | — | Resume an existing persisted session by UUID from `~/.perturn/sessions.db`. |
 | `--provider <NAME>` | `PERTURN_PROVIDER` | `perturn` (if logged in) else `openrouter` | Override the active LLM provider (`perturn`, `openai`, `openai-chat`, `anthropic`, `gemini`, `openrouter`, `ollama`, or any custom `[providers.<name>]`). |
 | `--model <ID>` | `PERTURN_MODEL` | provider default | Override the active model identifier (e.g., `auto`, `claude-sonnet-4-20250514`, `gpt-5`, `gemini-2.5-pro`). |
@@ -342,11 +343,13 @@ perturn --turn-mode ask -p "Where is workspace trust verified?"
 
 ### Streaming NDJSON (`--mode json`)
 
-Emits one JSON event per line as the turn progresses (`turn_started`, `thinking_delta`, `message_delta`, `tool_started`, `tool_finished`, `usage`, `turn_settled`, `run_completed`), making it easy to parse with `jq` or CI runners:
+Emits one JSON event per line as the turn progresses (`turn.started`, `thinking.delta`, `message.delta`, `tool.started`, `tool.finished`, `model.resolved`, `context.usage`, `turn.settled`, and a final `run.completed` summary carrying `session_id`, `assistant_text`, `called_tools`, `usage`, `cost_usd`, `turns`, and `aborted`), making it easy to parse with `jq` or feed into CI runners:
 
 ```bash
 perturn --mode json --yes --max-turns 10 --max-budget-usd 0.50 \
+  --transcript-out run.json \
   -p "Run cargo test and fix any failing unit test"
+perturn eval suite.toml --transcript run.json
 ```
 
 ### Structured JSON Output (`--output-schema`)
