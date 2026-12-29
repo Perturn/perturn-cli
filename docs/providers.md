@@ -47,6 +47,19 @@ When connected to a Perturn Team server:
 - The TUI footer and `/cost` display the exact model & tier selected by the router (e.g. `perturn/auto → anthropic/claude-sonnet-4 [mid]`).
 - `/model` populates live suggestions from `/v1/models` and supports both inline autocomplete (`/model son`) and a searchable picker modal (bare `/model`).
 
+## Reasoning Effort Mapping (`--effort`, `/effort`, `Shift+Tab`)
+
+`perturn` supports five portable reasoning effort tiers (`off`, `low`, `medium`, `high`, `max`) and translates them natively for each wire protocol:
+
+| Wire Adapter | How `ReasoningEffort` Is Sent |
+| --- | --- |
+| `anthropic-messages` | Extended `thinking` budget (`budget_tokens` scaled per level; omitted when `off`) |
+| `openai-responses` | `reasoning: { effort: "low" \| "medium" \| "high" }` (omitted when `off`) |
+| `openai-chat` | `reasoning_effort` field (`low` / `medium` / `high` when enabled) |
+| `gemini-native` | `generationConfig.thinkingConfig.thinkingBudget` scaled per level (`0` when `off`) |
+
+Configure a persistent default with `default_effort = "medium"` in `~/.perturn/config.toml`, override per run with `--effort high` (or `PERTURN_EFFORT=high`), or cycle live in the TUI with `Shift+Tab` / `/effort`.
+
 ## Configuration File (`~/.perturn/config.toml`)
 
 Create a starter config with `perturn config init`:
@@ -54,8 +67,10 @@ Create a starter config with `perturn config init`:
 ```toml
 default_provider = "openrouter"
 default_model = "anthropic/claude-sonnet-4"
-approval_policy = "auto-read" # auto-read | ask-writes | ask-shell | full-auto
-theme = "dark"                # dark | light
+fast_model = "anthropic/claude-haiku-4" # optional: used for /compact and summaries
+default_effort = "medium"               # optional: off | low | medium | high | max
+approval_policy = "auto-read"           # auto-read | ask-all | full-auto
+max_steps_per_turn = 64
 
 [providers.custom-vllm]
 wire = "openai-chat"
@@ -64,4 +79,4 @@ api_key_env = "VLLM_API_KEY"
 default_model = "qwen2.5-coder-32b"
 ```
 
-Project-level overrides can be placed in `<workspace>/.perturn/config.toml`.
+Project-level overrides can be placed in `<workspace>/.perturn/config.toml` (with security clamps preventing silent escalation). See [Configuration, Skills, Rules & Security](configuration-and-security.md) for `[permissions]` rules and `[dlp]` secret redaction settings.

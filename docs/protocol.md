@@ -1,9 +1,18 @@
-# Perturn Wire Protocol v2 (`perturn --mode rpc`)
+# Perturn Wire Protocol v2 (`--mode rpc`) & Agent Client Protocol (`perturn acp`)
 
-`perturn --mode rpc` speaks **bidirectional JSON-RPC 2.0** over newline-delimited JSON (`stdin` / `stdout`, UTF-8, one JSON object per line). Logs and diagnostics go strictly to `stderr`.
+`perturn` exposes two stdio JSON-RPC protocols:
+
+1. **Perturn Wire Protocol v2 (`perturn --mode rpc`)** — bidirectional JSON-RPC 2.0 + Extension Host protocol built for Perturn Desktop, Mobile, and custom orchestrators.
+2. **Agent Client Protocol v1 (`perturn acp`)** — native ACP stdio server for **Zed**, **JetBrains IDEs**, **Neovim**, and **Emacs**.
+
+Both protocols use newline-delimited UTF-8 JSON on `stdin`/`stdout` (leading UTF-8 BOMs are stripped safely), with logs and diagnostics written strictly to `stderr`.
+
+---
+
+## Perturn Wire Protocol v2 (`perturn --mode rpc`)
 
 This protocol replaces legacy `pi --mode rpc` hosts with:
-- First-class typed **`TurnMode`** (`agent`, `ask`, `edit`) instead of string-prefix hacks
+- First-class typed **`TurnMode`** (`agent`, `ask`, `plan`, `edit`) instead of string-prefix hacks
 - Structured **`UiRequest::Approval`** payloads carrying exact unified `FileDiff` hunks and risk levels
 - Cursor-paginated **`session.messages`** (preventing multi-megabyte single-line JSON dumps)
 - Explicit **`turn.settled`** events separate from low-level LLM step completion
@@ -41,6 +50,8 @@ Both the Host and Core may send requests over the same full-duplex stream. In-fl
 | `session.switch` | `{ session_id }` | `{ session_id }` |
 | `session.fork` | `{ session_id?, up_to_seq?, title? }` | `SessionSummary` |
 | `session.compact` | `{}` | `{ compacted: boolean, messages_before?, messages_after? }` |
+| `model.set` | `{ provider?, model }` | `{ provider, model }` |
+| `model.list` | `{}` | `{ provider, active_model, models: ModelInfo[] }` |
 | `commands.list` | `{}` | `{ commands: [{ name, description }] }` |
 | `ui.respond` | `{ response: UiResponse }` | `{ matched: boolean }` |
 | `shutdown` | `{}` | `{ ok: true }` (cancels active turn and exits cleanly) |
@@ -115,3 +126,34 @@ Supported `action` values:
 | `-32001` | Turn busy (`turn.start` while a turn is already running) |
 | `-32002` | Session not found |
 | `-32010` | Extension Host reverse call failed or timed out |
+
+---
+
+## Agent Client Protocol (`perturn acp`)
+
+`perturn acp` (or `perturn --mode acp`) implements an **Agent Client Protocol (ACP) v1** JSON-RPC 2.0 stdio server so standard ACP-compatible editors can drive `perturn` directly with zero editor-specific glue.
+
+### Supported ACP Methods & Notifications
+
+| Direction | Method | Purpose |
+| --- | --- | --- |
+| Client → Agent | `initialize` | Negotiates ACP protocol version (`1`) and advertises agent capabilities (`loadSession`, prompt image/text support). |
+| Client → Agent | `session/new` | Creates a new session scoped to the requested `cwd` and returns `{ sessionId }`. |
+| Client → Agent | `session/load` | Resumes an existing persisted SQLite session by ID and replays its transcript as `session/update` notifications. |
+| Client → Agent | `session/prompt` | Starts an agent turn from ACP content blocks (`text`, `image`, `resource_link`) and returns `{ stopReason }`. |
+| Client → Agent | `session/cancel` | Aborts the active turn cleanly via `CancellationToken`. |
+| Agent → Client | `session/update` | Streams `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, and `plan` updates. |
+| Agent → Client | `session/request_permission` | Bridges `UiRequest::Approval` prompts (allow once, allow session, reject) back to the editor UI. |
+
+### Example Editor Configuration (Zed `settings.json`)
+
+```json
+{
+  "agent_servers": {
+    "Perturn": {
+      "command": "perturn",
+      "args": ["acp", "--sandbox", "workspace-write"]
+    }
+  }
+}
+```
