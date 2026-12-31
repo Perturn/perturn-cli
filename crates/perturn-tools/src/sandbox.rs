@@ -201,8 +201,10 @@ pub struct SandboxProcessGuard {
 }
 
 impl SandboxProcessGuard {
-    /// Attaches OS-level process-tree containment to `child` whenever `mode != SandboxMode::Off`.
-    pub fn attach(mode: SandboxMode, child: &tokio::process::Child) -> Result<Self, String> {
+    /// Pre-creates OS-level process-tree containment BEFORE `Command::spawn()` whenever
+    /// `mode != SandboxMode::Off` (creates a Win32 Job Object on Windows; no-op elsewhere).
+    #[cfg_attr(not(windows), allow(clippy::unnecessary_wraps))]
+    pub fn prepare(mode: SandboxMode) -> Result<Self, String> {
         if mode == SandboxMode::Off {
             return Ok(Self::default());
         }
@@ -210,15 +212,41 @@ impl SandboxProcessGuard {
         #[cfg(windows)]
         {
             let job = crate::win_sandbox::WindowsJobGuard::create(mode)?;
-            job.assign_child(child)?;
             Ok(Self { job: Some(job) })
         }
 
         #[cfg(not(windows))]
         {
-            let _ = child;
             Ok(Self {})
         }
+    }
+
+    /// Assigns `child` to this pre-created OS process-tree guard (Win32 `AssignProcessToJobObject`
+    /// on Windows; no-op elsewhere or when prepared for `SandboxMode::Off`).
+    #[cfg_attr(not(windows), allow(clippy::unused_self, clippy::unnecessary_wraps))]
+    pub fn attach(&self, child: &mut tokio::process::Child) -> Result<(), String> {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.assign_child(child)?;
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+        }
+
+        Ok(())
+    }
+
+    /// Convenience helper combining [`Self::prepare`] and [`Self::attach`] for an already-spawned
+    /// child process. Prefer calling `prepare` before `spawn()` and `attach` immediately after.
+    pub fn attach_new(
+        mode: SandboxMode,
+        child: &mut tokio::process::Child,
+    ) -> Result<Self, String> {
+        let guard = Self::prepare(mode)?;
+        guard.attach(child)?;
+        Ok(guard)
     }
 
     /// Returns `true` if `child` is currently attached to an active OS process-tree guard
@@ -245,7 +273,7 @@ impl SandboxProcessGuard {
     pub fn terminate(&self) {
         #[cfg(windows)]
         if let Some(job) = &self.job {
-            job.terminate(1);
+            let _ = job.terminate(1);
         }
     }
 }
@@ -288,10 +316,10 @@ pub fn detect_sandbox_backend(mode: SandboxMode) -> SandboxBackend {
 
     #[cfg(windows)]
     {
-        if crate::win_sandbox::WindowsJobGuard::create(mode).is_ok() {
+        if crate::win_sandbox::is_job_object_available() {
             SandboxBackend::WindowsJobObject
         } else {
-            SandboxBackend::WindowsRestrictedEnv
+            SandboxBackend::FallbackUnwrapped
         }
     }
 
@@ -596,6 +624,21 @@ fn windows_command_script(command: &str, mode: SandboxMode) -> String {
 
 #[cfg(any(windows, test))]
 fn build_windows_sandbox(command: &str, cwd: &Path, mode: SandboxMode) -> SandboxCommand {
+    #[cfg(windows)]
+    let job_available = crate::win_sandbox::is_job_object_available();
+    #[cfg(not(windows))]
+    let job_available = true;
+
+    build_windows_sandbox_with_availability(command, cwd, mode, job_available)
+}
+
+#[cfg(any(windows, test))]
+fn build_windows_sandbox_with_availability(
+    command: &str,
+    cwd: &Path,
+    mode: SandboxMode,
+    job_available: bool,
+) -> SandboxCommand {
     let script = windows_command_script(command, mode);
     let mut cmd = Command::new("powershell");
     cmd.args([
@@ -612,24 +655,19 @@ fn build_windows_sandbox(command: &str, cwd: &Path, mode: SandboxMode) -> Sandbo
     .env("PERTURN_SANDBOX_CWD", windows_display_path(cwd))
     .kill_on_drop(true);
 
-    #[cfg(windows)]
-    let job_available = crate::win_sandbox::WindowsJobGuard::create(mode).is_ok();
-    #[cfg(not(windows))]
-    let job_available = true;
-
     let (backend, fallback_reason) = if job_available {
         let note = match mode {
             SandboxMode::Off => None,
             SandboxMode::ReadOnly => Some(
-                "Windows Win32 Job Object sandbox enforces process-tree containment, active-process cap (16), UI/clipboard isolation, Restricted PowerShell policy, workspace cwd pin, and secret env scrubbing (kernel read-only filesystem and network isolation require AppContainer/WSL)"
+                "Windows Win32 Job Object sandbox enforces process-tree containment, active-process cap (16), UI/clipboard isolation, Restricted PowerShell policy, sets initial workspace cwd, and scrubs secret env vars (kernel read-only filesystem and network isolation require AppContainer/WSL)"
                     .to_string(),
             ),
             SandboxMode::WorkspaceWrite => Some(
-                "Windows Win32 Job Object sandbox enforces process-tree containment, active-process cap (64), UI/clipboard isolation, Restricted PowerShell policy, workspace cwd pin, and secret env scrubbing (kernel filesystem write isolation requires AppContainer/WSL)"
+                "Windows Win32 Job Object sandbox enforces process-tree containment, active-process cap (128), UI/clipboard isolation, Restricted PowerShell policy, sets initial workspace cwd, and scrubs secret env vars (kernel filesystem write isolation requires AppContainer/WSL)"
                     .to_string(),
             ),
             SandboxMode::WorkspaceOffline => Some(
-                "Windows Win32 Job Object sandbox enforces process-tree containment, active-process cap (64), UI/clipboard isolation, Restricted PowerShell policy, workspace cwd pin, and secret env scrubbing (kernel filesystem write and network isolation require AppContainer/WSL)"
+                "Windows Win32 Job Object sandbox enforces process-tree containment, active-process cap (128), UI/clipboard isolation, Restricted PowerShell policy, sets initial workspace cwd, and scrubs secret env vars (kernel filesystem write and network isolation require AppContainer/WSL)"
                     .to_string(),
             ),
         };
@@ -638,19 +676,19 @@ fn build_windows_sandbox(command: &str, cwd: &Path, mode: SandboxMode) -> Sandbo
         let note = match mode {
             SandboxMode::Off => None,
             SandboxMode::ReadOnly => Some(
-                "Windows shell sandboxing scrubs secret env vars, enforces Restricted execution policy, and pins workspace cwd (Win32 Job Object unavailable; kernel read-only filesystem and network isolation require AppContainer/WSL)"
+                "Win32 Job Object is unavailable; falling back to unwrapped shell (scrubs secret env vars, enforces Restricted execution policy, and sets initial workspace cwd; kernel read-only filesystem and network isolation require AppContainer/WSL)"
                     .to_string(),
             ),
             SandboxMode::WorkspaceWrite => Some(
-                "Windows shell sandboxing scrubs secret env vars, enforces Restricted execution policy, and pins workspace cwd (Win32 Job Object unavailable; kernel write isolation requires AppContainer/WSL)"
+                "Win32 Job Object is unavailable; falling back to unwrapped shell (scrubs secret env vars, enforces Restricted execution policy, and sets initial workspace cwd; kernel write isolation requires AppContainer/WSL)"
                     .to_string(),
             ),
             SandboxMode::WorkspaceOffline => Some(
-                "Windows shell sandboxing scrubs secret env vars, enforces Restricted execution policy, and pins workspace cwd (Win32 Job Object unavailable; kernel write and network isolation require AppContainer/WSL)"
+                "Win32 Job Object is unavailable; falling back to unwrapped shell (scrubs secret env vars, enforces Restricted execution policy, and sets initial workspace cwd; kernel write and network isolation require AppContainer/WSL)"
                     .to_string(),
             ),
         };
-        (SandboxBackend::WindowsRestrictedEnv, note)
+        (SandboxBackend::FallbackUnwrapped, note)
     };
 
     SandboxCommand {
@@ -1027,8 +1065,24 @@ mod tests {
             let built = build_windows_sandbox("echo ok", cwd, mode);
             assert_eq!(built.backend, SandboxBackend::WindowsJobObject);
             assert!(built.fallback_reason.as_deref().is_some_and(|reason| {
-                reason.contains("Win32 Job Object") && reason.contains("AppContainer/WSL")
+                reason.contains("Win32 Job Object")
+                    && reason.contains("sets initial workspace cwd")
+                    && !reason.contains("pins workspace cwd")
+                    && reason.contains("AppContainer/WSL")
             }));
+
+            let unavailable = build_windows_sandbox_with_availability("echo ok", cwd, mode, false);
+            assert_eq!(unavailable.backend, SandboxBackend::FallbackUnwrapped);
+            assert!(
+                unavailable
+                    .fallback_reason
+                    .as_deref()
+                    .is_some_and(|reason| {
+                        reason.contains("Win32 Job Object is unavailable")
+                            && reason.contains("sets initial workspace cwd")
+                            && !reason.contains("pins workspace cwd")
+                    })
+            );
 
             let std_cmd = built.command.as_std();
             assert_eq!(std_cmd.get_program(), OsStr::new("powershell"));
@@ -1076,32 +1130,38 @@ mod tests {
         };
 
         // SandboxMode::Off produces a no-op guard cleanly.
+        let off_guard =
+            SandboxProcessGuard::prepare(SandboxMode::Off).expect("prepare off sandbox guard");
         let mut off_cmd = build_sandboxed_command(sleep_cmd, dir.path(), SandboxMode::Off);
         off_cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let mut off_child = off_cmd.spawn().expect("spawn off child");
-        let off_guard = SandboxProcessGuard::attach(SandboxMode::Off, &off_child)
+        off_guard
+            .attach(&mut off_child)
             .expect("attach off sandbox guard");
         assert!(!off_guard.is_process_contained(&off_child));
         off_guard.terminate();
         let _ = off_child.kill().await;
         let _ = off_child.wait().await;
 
-        // Active sandbox mode attaches the OS guard and terminates the child tree cleanly.
+        // Active sandbox mode pre-creates the OS guard, attaches it, and terminates cleanly.
         let mut built =
             build_sandboxed_command_detailed(sleep_cmd, dir.path(), SandboxMode::WorkspaceWrite);
         if built.backend == SandboxBackend::FallbackUnwrapped {
             return;
         }
+        let guard = SandboxProcessGuard::prepare(SandboxMode::WorkspaceWrite)
+            .expect("prepare active sandbox guard");
         built
             .command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let mut child = built.command.spawn().expect("spawn sandboxed sleeper");
-        let guard = SandboxProcessGuard::attach(SandboxMode::WorkspaceWrite, &child)
+        guard
+            .attach(&mut child)
             .expect("attach active sandbox guard");
         #[cfg(windows)]
         assert!(guard.is_process_contained(&child));

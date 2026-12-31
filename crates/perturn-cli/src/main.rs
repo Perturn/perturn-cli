@@ -569,6 +569,7 @@ async fn main() -> Result<()> {
             if cli.prompt.is_some() {
                 bail!("--print/-p cannot be combined with `acp`");
             }
+            warn_ignored_transcript_out(cli.transcript_out.as_deref(), "`acp`");
             validate_launch_flags(cli.max_turns, cli.max_budget_usd)?;
             let config = Config::load(&paths.config_file(), Some(&project_cfg))?;
             let turn_mode = match cli.turn_mode {
@@ -618,6 +619,7 @@ async fn main() -> Result<()> {
             let effort_override = resolve_effort_override(cli.effort.as_deref(), &config)?;
             let sandbox_mode = resolve_sandbox_override(cli.sandbox.as_deref(), &config)?;
             if let Some(file_path) = tasks_file {
+                warn_ignored_transcript_out(cli.transcript_out.as_deref(), "`batch --tasks-file`");
                 let suite =
                     BatchTasksFile::load_from_path(&file_path).map_err(|e| anyhow::anyhow!(e))?;
                 run_batch_file(BatchFileParams {
@@ -634,6 +636,8 @@ async fn main() -> Result<()> {
                     concurrency,
                     auto_merge: merge,
                     cleanup_unchanged: !keep_unchanged,
+                    allowed_tools: parse_tools_allowlist(cli.tools.as_deref()),
+                    max_turns: cli.max_turns,
                 })
                 .await
             } else if let Some(goal) = prompt
@@ -691,6 +695,17 @@ async fn main() -> Result<()> {
             // Support piping stdin into `-p` (e.g. `git diff | perturn -p "review this diff"`).
             let effective_prompt = merge_piped_stdin(cli.prompt, cli.mode)?;
             validate_prompt_mode(cli.mode, had_cli_prompt, effective_prompt.as_deref())?;
+            if effective_prompt.is_none() {
+                let mode_label = match cli.mode {
+                    RunMode::Tui => "`tui`",
+                    RunMode::Repl => "`repl`",
+                    RunMode::Rpc => "`rpc`",
+                    RunMode::Acp => "`acp`",
+                    RunMode::Print => "`print`",
+                    RunMode::Json => "`json`",
+                };
+                warn_ignored_transcript_out(cli.transcript_out.as_deref(), mode_label);
+            }
             let config = Config::load(&paths.config_file(), Some(&project_cfg))?;
             let turn_mode = match cli.turn_mode {
                 CliTurnMode::Agent => TurnMode::Agent,
@@ -726,6 +741,14 @@ async fn main() -> Result<()> {
             })
             .await
         }
+    }
+}
+
+fn warn_ignored_transcript_out(transcript_out: Option<&std::path::Path>, mode_label: &str) {
+    if transcript_out.is_some() {
+        eprintln!(
+            "[warning] --transcript-out is ignored in {mode_label} mode; it only applies to headless `-p` / `--mode print` / `--mode json` runs"
+        );
     }
 }
 
@@ -1714,10 +1737,6 @@ fn run_doctor(
             cfg.default_provider, cfg.default_model, cfg.approval_policy
         );
     }
-    println!(
-        "os sandbox:     {}",
-        detect_sandbox_backend(SandboxMode::WorkspaceWrite)
-    );
     println!("acp server:     available (perturn acp)");
     println!("worktrees:      {}", format_doctor_worktrees(cwd));
 

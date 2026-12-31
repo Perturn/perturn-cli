@@ -452,6 +452,10 @@ impl AgentSession {
         self.base_tool_ctx.sandbox_mode
     }
 
+    pub const fn approval_policy(&self) -> ApprovalPolicy {
+        self.opts.approval_policy
+    }
+
     pub fn set_sandbox_mode(&mut self, mode: perturn_tools::SandboxMode) {
         self.base_tool_ctx.sandbox_mode = mode;
         if let Some(sub) = &self.subagents {
@@ -1201,7 +1205,11 @@ impl AgentSession {
         cancel: &CancellationToken,
         events_tx: &mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<StepOutput, CoreError> {
-        let mut rx = self.llm.stream(req).await?;
+        let mut rx = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(CoreError::Aborted),
+            res = self.llm.stream(req) => res?,
+        };
         let mut text = String::new();
         let mut thinking = String::new();
         let mut thinking_sig: Option<String> = None;
@@ -1902,5 +1910,75 @@ mod tests {
         );
         assert!(!req.extra_headers.contains_key("X-Agentdox-Scope"));
         assert!(!req.extra_headers.contains_key("X-Agentdox-Origin"));
+    }
+
+    #[tokio::test]
+    async fn cancel_aborts_pending_llm_stream_handshake() {
+        struct HangingLlm;
+
+        #[async_trait::async_trait]
+        impl LlmProvider for HangingLlm {
+            async fn stream(
+                &self,
+                _req: &LlmRequest,
+            ) -> Result<
+                mpsc::Receiver<Result<StreamEvent, perturn_llm::LlmError>>,
+                perturn_llm::LlmError,
+            > {
+                std::future::pending().await
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let llm: Arc<dyn LlmProvider> = Arc::new(HangingLlm);
+        let tools = Arc::new(ToolRegistry::with_builtins());
+        let store = Arc::new(SqliteSessionStore::open_in_memory().expect("db"));
+        let mut session = AgentSession::open(
+            SessionOptions {
+                workspace: dir.path().to_path_buf(),
+                home_dir: None,
+                provider: "perturn".to_string(),
+                wire: WireProtocol::OpenAiChat,
+                model: "auto".to_string(),
+                approval_policy: ApprovalPolicy::FullAuto,
+                max_steps_per_turn: 4,
+                headless: true,
+                system_prompt_extra: None,
+                ui_handler: None,
+                session_id: None,
+                enable_subagents: false,
+                auto_compact_threshold_pct: 85,
+                subagent_meta: None,
+            },
+            llm,
+            tools,
+            store,
+        )
+        .expect("open session");
+
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            cancel_trigger.cancel();
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            session.run_turn("hello", TurnMode::Agent, cancel, &tx),
+        )
+        .await
+        .expect("cancellation must not hang on llm.stream()")
+        .expect("aborted turn settles cleanly");
+        assert_eq!(result, "");
+
+        let mut saw_aborted = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, AgentEvent::TurnSettled { aborted: true, .. }) {
+                saw_aborted = true;
+            }
+        }
+        assert!(saw_aborted, "expected TurnSettled {{ aborted: true }}");
     }
 }

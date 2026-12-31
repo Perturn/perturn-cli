@@ -515,7 +515,7 @@ impl BatchRuntime {
         let progress_label = format!("wt:{label}");
 
         if parent_cancel.is_cancelled() {
-            let handle_str = format!("batch:{}", Uuid::nil());
+            let handle_str = format!("batch:{}", Uuid::new_v4());
             self.emit_progress(
                 &handle_str,
                 &progress_label,
@@ -575,7 +575,7 @@ impl BatchRuntime {
         let wt = match wt {
             Ok(handle) => handle,
             Err(err) => {
-                let handle_str = format!("batch:{}", Uuid::nil());
+                let handle_str = format!("batch:{}", Uuid::new_v4());
                 let reply = format!("failed to create isolated worktree: {err}");
                 self.emit_progress(&handle_str, &progress_label, SubagentStatus::Error, &err);
                 if let Some(hooks) = &self.hooks {
@@ -613,7 +613,7 @@ impl BatchRuntime {
         ) {
             Ok(session) => session.id,
             Err(err) => {
-                let handle_str = format!("batch:{}", Uuid::nil());
+                let handle_str = format!("batch:{}", Uuid::new_v4());
                 let reply = format!("failed to create batch child session: {err}");
                 self.emit_progress(
                     &handle_str,

@@ -217,7 +217,7 @@ Before tool outputs are sent to an external LLM provider, `perturn` scans them l
 
 ## Security & Privacy Architecture
 
-- **Zero `unsafe` Rust:** `#![forbid]` / `unsafe_code = "deny"` across all 10 workspace crates.
+- **Safe Rust with Audited FFI Boundaries:** `unsafe_code = "deny"` workspace-wide across all 10 crates, with two small audited `#[cfg(windows)]` Win32 FFI modules (DPAPI credential protection and Win32 Job Objects process sandboxing).
 - **OS Credential Stores:** Perturn access keys, refresh tokens, MCP OAuth/bearer tokens, and plugin secrets are stored in Windows DPAPI (with volatile plaintext zero-wipe), macOS Keychain, or Linux Secret Service — never left in plaintext JSON.
 - **Private Filesystem Permissions:** `~/.perturn/`, `sessions.db`, `remote.json`, and lockfiles are written atomically with `0700` directory / `0600` file permissions.
 - **Workspace Trust Pins (`perturn trust`):** Project-local executable configs (`.perturn/mcp.json`, `.perturn/hooks.toml`, `.perturn/plugins/`) will not execute until you explicitly run `perturn trust`. Trust pins are bound to the SHA-256 hash of those files (including symlink detection and target hashing) — any git pull, symlink retargeting, or modification invalidates the pin until re-approved.

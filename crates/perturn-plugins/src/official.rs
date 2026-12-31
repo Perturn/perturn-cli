@@ -860,61 +860,291 @@ for raw in sys.stdin:
 
 const SECURITY_GUARD_SH: &str = r#"#!/bin/sh
 set -eu
-RAW="$(cat)"
-if printf '%s' "$RAW" | grep -qE '"tool_name"[[:space:]]*:[[:space:]]*"(edit|write)"'; then
-  PATH_VAL="$(printf '%s' "$RAW" | sed -n 's/.*"path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-  BASE="$(basename "$PATH_VAL" | tr '[:upper:]' '[:lower:]')"
-  case "$BASE" in
-    .env.example|.env.sample|.env.template) ;;
-    .env|.env.*)
-      printf '%s\n' '{"action":"block","reason":"security-guard: editing .env files is blocked"}'
-      exit 0
-      ;;
-  esac
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -c '
+import json, re, sys
+
+def is_blocked_env_path(raw):
+    if not isinstance(raw, str):
+        return False
+    s = raw.strip().replace("\\", "/")
+    if not s:
+        return False
+    stack = []
+    for seg in s.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if stack:
+                stack.pop()
+            continue
+        stack.append(seg)
+    if not stack:
+        return False
+    leaf = stack[-1].lower()
+    return (leaf == ".env" or leaf.startswith(".env.")) and leaf not in (
+        ".env.example", ".env.sample", ".env.template"
+    )
+
+raw = sys.stdin.read()
+if not raw.strip():
+    print("{\"action\":\"continue\"}")
+    sys.exit(0)
+try:
+    data = json.loads(raw)
+except Exception:
+    print("{\"action\":\"continue\"}")
+    sys.exit(0)
+
+if not isinstance(data, dict):
+    print("{\"action\":\"continue\"}")
+    sys.exit(0)
+
+tool = str(data.get("tool_name") or "").lower()
+inp = data.get("input") if isinstance(data.get("input"), dict) else {}
+
+if tool in ("edit", "write"):
+    if is_blocked_env_path(inp.get("path")):
+        print("{\"action\":\"block\",\"reason\":\"security-guard: editing .env files is blocked\"}")
+        sys.exit(0)
+elif tool == "apply_patch":
+    patch = inp.get("patch")
+    if isinstance(patch, str):
+        for line in patch.splitlines():
+            m = re.match(r"^\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s*(.+?)\s*$", line)
+            if m and is_blocked_env_path(m.group(1)):
+                print("{\"action\":\"block\",\"reason\":\"security-guard: patching .env files is blocked\"}")
+                sys.exit(0)
+elif tool == "bash":
+    cmd = str(inp.get("command") or "")
+    if re.search(r"(?i)(?:^|[^a-z0-9_])rm\s+(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|-[a-z]*r[a-z]*\s+-[a-z]*f[a-z]*|-[a-z]*f[a-z]*\s+-[a-z]*r[a-z]*)\s+/(?:\*|\s|$)", cmd):
+        print("{\"action\":\"block\",\"reason\":\"security-guard: destructive rm -rf / command is blocked\"}")
+        sys.exit(0)
+    if re.search(r"(?i)(?:^|[^a-z0-9_])git\s+push(?:\s|$)", cmd) and re.search(r"(?i)(?:^|\s)(?:--force(?:\s|$)|-f(?:\s|$))", cmd) and not re.search(r"(?i)--force-with-lease", cmd):
+        print("{\"action\":\"block\",\"reason\":\"security-guard: git push --force is blocked (use --force-with-lease if required)\"}")
+        sys.exit(0)
+
+print("{\"action\":\"continue\"}")
+'
 fi
-if printf '%s' "$RAW" | grep -qE '"tool_name"[[:space:]]*:[[:space:]]*"apply_patch"'; then
-  BLOCK_PATCH="$(printf '%s' "$RAW" | awk '{
-    gsub(/\\r\\n|\\n|\\r/, "\n");
-    gsub(/\\"/, "\"");
-    gsub(/\\\\/, "/");
-    n = split($0, lines, "\n");
-    for (i = 1; i <= n; i++) {
-      line = lines[i];
-      sub(/^.*"patch"[[:space:]]*:[[:space:]]*"/, "", line);
-      if (match(line, /^\*\*\* (Update File|Add File|Delete File|Move to):[[:space:]]*/)) {
-        p = substr(line, RSTART + RLENGTH);
-        sub(/".*$/, "", p);
-        sub(/[[:space:]]+$/, "", p);
-        sub(/^.*\//, "", p);
-        b = tolower(p);
-        if ((b == ".env" || index(b, ".env.") == 1) && b != ".env.example" && b != ".env.sample" && b != ".env.template") {
-          print "BLOCK";
-          exit 0;
+
+exec awk '
+function skip_ws(s, p, n,    c) {
+  while (p <= n) {
+    c = substr(s, p, 1)
+    if (c == " " || c == "\t" || c == "\r" || c == "\n") p++
+    else break
+  }
+  return p
+}
+function hexval(h,    i, c, v, idx) {
+  v = 0
+  h = tolower(h)
+  for (i = 1; i <= length(h); i++) {
+    c = substr(h, i, 1)
+    idx = index("0123456789abcdef", c)
+    if (idx == 0) return -1
+    v = v * 16 + (idx - 1)
+  }
+  return v
+}
+function parse_str(s, p, n,    out, c, esc, hv) {
+  out = ""
+  if (substr(s, p, 1) != "\"") { PSTR = ""; PPOS = p; return 0 }
+  p++
+  while (p <= n) {
+    c = substr(s, p, 1)
+    if (c == "\"") { PSTR = out; PPOS = p + 1; return 1 }
+    if (c == "\\" && p < n) {
+      p++
+      esc = substr(s, p, 1)
+      if (esc == "\"" || esc == "\\" || esc == "/") out = out esc
+      else if (esc == "n") out = out "\n"
+      else if (esc == "r") out = out "\r"
+      else if (esc == "t") out = out "\t"
+      else if (esc == "b") out = out "\b"
+      else if (esc == "f") out = out "\f"
+      else if (esc == "u" && p + 4 <= n) {
+        hv = hexval(substr(s, p + 1, 4))
+        if (hv > 0 && hv < 128) out = out sprintf("%c", hv)
+        p += 4
+      } else {
+        out = out esc
+      }
+      p++
+      continue
+    }
+    out = out c
+    p++
+  }
+  PSTR = out
+  PPOS = p
+  return 0
+}
+function skip_val(s, p, n,    c, depth) {
+  p = skip_ws(s, p, n)
+  if (p > n) return p
+  c = substr(s, p, 1)
+  if (c == "\"") { parse_str(s, p, n); return PPOS }
+  if (c == "{" || c == "[") {
+    depth = 0
+    while (p <= n) {
+      c = substr(s, p, 1)
+      if (c == "\"") { parse_str(s, p, n); p = PPOS; continue }
+      if (c == "{" || c == "[") { depth++; p++; continue }
+      if (c == "}" || c == "]") {
+        depth--; p++
+        if (depth <= 0) return p
+        continue
+      }
+      p++
+    }
+    return p
+  }
+  while (p <= n) {
+    c = substr(s, p, 1)
+    if (c == "," || c == "}" || c == "]" || c == " " || c == "\t" || c == "\r" || c == "\n") break
+    p++
+  }
+  return p
+}
+function is_blocked_env_path(raw,    s, m, parts, i, seg, sp, stack, leaf) {
+  s = raw
+  gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", s)
+  if (s == "") return 0
+  gsub(/\\/, "/", s)
+  m = split(s, parts, "/")
+  sp = 0
+  for (i = 1; i <= m; i++) {
+    seg = parts[i]
+    if (seg == "" || seg == ".") continue
+    if (seg == "..") {
+      if (sp > 0) sp--
+      continue
+    }
+    sp++
+    stack[sp] = seg
+  }
+  if (sp == 0) return 0
+  leaf = tolower(stack[sp])
+  if ((leaf == ".env" || index(leaf, ".env.") == 1) && leaf != ".env.example" && leaf != ".env.sample" && leaf != ".env.template") {
+    return 1
+  }
+  return 0
+}
+{ src = (NR == 1 ? $0 : src "\n" $0) }
+END {
+  len = length(src)
+  pos = skip_ws(src, 1, len)
+  tool = ""
+  if (substr(src, pos, 1) == "{") {
+    pos++
+    while (pos <= len) {
+      pos = skip_ws(src, pos, len)
+      if (substr(src, pos, 1) == "}") break
+      if (!parse_str(src, pos, len)) break
+      k = PSTR; pos = skip_ws(src, PPOS, len)
+      if (substr(src, pos, 1) != ":") break
+      pos = skip_ws(src, pos + 1, len)
+      if (k == "tool_name" && substr(src, pos, 1) == "\"") {
+        parse_str(src, pos, len)
+        tool = tolower(PSTR)
+        pos = PPOS
+      } else if (k == "input" && substr(src, pos, 1) == "{") {
+        pos++
+        while (pos <= len) {
+          pos = skip_ws(src, pos, len)
+          if (substr(src, pos, 1) == "}") { pos++; break }
+          if (!parse_str(src, pos, len)) break
+          ik = PSTR; pos = skip_ws(src, PPOS, len)
+          if (substr(src, pos, 1) != ":") break
+          pos = skip_ws(src, pos + 1, len)
+          if ((ik == "path" || ik == "patch" || ik == "command") && substr(src, pos, 1) == "\"") {
+            parse_str(src, pos, len)
+            inp[ik] = PSTR
+            pos = PPOS
+          } else {
+            pos = skip_val(src, pos, len)
+          }
+          pos = skip_ws(src, pos, len)
+          if (substr(src, pos, 1) == ",") pos++
+          else if (substr(src, pos, 1) == "}") { pos++; break }
+          else break
+        }
+      } else {
+        pos = skip_val(src, pos, len)
+      }
+      pos = skip_ws(src, pos, len)
+      if (substr(src, pos, 1) == ",") pos++
+      else break
+    }
+  }
+
+  if (tool == "edit" || tool == "write") {
+    if (is_blocked_env_path(inp["path"])) {
+      print "{\"action\":\"block\",\"reason\":\"security-guard: editing .env files is blocked\"}"
+      exit 0
+    }
+  } else if (tool == "apply_patch") {
+    patch = inp["patch"]
+    gsub(/\r\n/, "\n", patch)
+    gsub(/\r/, "\n", patch)
+    ln = split(patch, lines, "\n")
+    for (i = 1; i <= ln; i++) {
+      line = lines[i]
+      if (match(line, /^\*\*\*[ \t]+(Update File|Add File|Delete File|Move to):[ \t]*/)) {
+        p = substr(line, RSTART + RLENGTH)
+        if (is_blocked_env_path(p)) {
+          print "{\"action\":\"block\",\"reason\":\"security-guard: patching .env files is blocked\"}"
+          exit 0
         }
       }
     }
-  }')"
-  if [ "$BLOCK_PATCH" = "BLOCK" ]; then
-    printf '%s\n' '{"action":"block","reason":"security-guard: patching .env files is blocked"}'
-    exit 0
-  fi
-fi
-if printf '%s' "$RAW" | grep -qE '"tool_name"[[:space:]]*:[[:space:]]*"bash"'; then
-  if printf '%s' "$RAW" | grep -qiE 'rm[[:space:]]+-[a-z]*([rf][a-z]*[fr])[a-z]*[[:space:]]+/(\*|[[:space:]]|")'; then
-    printf '%s\n' '{"action":"block","reason":"security-guard: destructive rm -rf / command is blocked"}'
-    exit 0
-  fi
-  if printf '%s' "$RAW" | grep -qiE 'git[[:space:]]+push' && \
-     printf '%s' "$RAW" | grep -qiE '([[:space:]]--force([[:space:]"]|$)|[[:space:]]-f([[:space:]"]|$))' && \
-     ! printf '%s' "$RAW" | grep -qiE -- '--force-with-lease'; then
-    printf '%s\n' '{"action":"block","reason":"security-guard: git push --force is blocked (use --force-with-lease if required)"}'
-    exit 0
-  fi
-fi
-printf '%s\n' '{"action":"continue"}'
+  } else if (tool == "bash") {
+    cmd = tolower(inp["command"])
+    if (cmd ~ /(^|[^a-z0-9_])rm[ \t]+(-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|-[a-z]*r[a-z]*[ \t]+-[a-z]*f[a-z]*|-[a-z]*f[a-z]*[ \t]+-[a-z]*r[a-z]*)[ \t]+\/(\*|[ \t]|$)/) {
+      print "{\"action\":\"block\",\"reason\":\"security-guard: destructive rm -rf / command is blocked\"}"
+      exit 0
+    }
+    if (cmd ~ /(^|[^a-z0-9_])git[ \t]+push([ \t]|$)/ &&
+        cmd ~ /(^|[ \t])(--force([ \t]|$)|-f([ \t]|$))/ &&
+        cmd !~ /--force-with-lease/) {
+      print "{\"action\":\"block\",\"reason\":\"security-guard: git push --force is blocked (use --force-with-lease if required)\"}"
+      exit 0
+    }
+  }
+  print "{\"action\":\"continue\"}"
+}
+'
 "#;
 
-const SECURITY_GUARD_PS1: &str = r#"$raw = [Console]::In.ReadToEnd()
+const SECURITY_GUARD_PS1: &str = r#"function Test-BlockedEnvPath([string]$raw) {
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        return $false
+    }
+    $norm = $raw.Trim() -replace '\\', '/'
+    $stack = New-Object System.Collections.Generic.List[string]
+    foreach ($seg in ($norm -split '/')) {
+        if ([string]::IsNullOrEmpty($seg) -or $seg -eq '.') {
+            continue
+        }
+        if ($seg -eq '..') {
+            if ($stack.Count -gt 0) {
+                $stack.RemoveAt($stack.Count - 1)
+            }
+            continue
+        }
+        $stack.Add($seg)
+    }
+    if ($stack.Count -eq 0) {
+        return $false
+    }
+    $leaf = $stack[$stack.Count - 1].ToLowerInvariant()
+    return ($leaf -eq '.env' -or $leaf.StartsWith('.env.')) -and
+        $leaf -ne '.env.example' -and $leaf -ne '.env.sample' -and $leaf -ne '.env.template'
+}
+
+$raw = [Console]::In.ReadToEnd()
 if ([string]::IsNullOrWhiteSpace($raw)) {
     Write-Output '{"action":"continue"}'
     exit 0
@@ -922,10 +1152,7 @@ if ([string]::IsNullOrWhiteSpace($raw)) {
 $data = $raw | ConvertFrom-Json
 $tool = "$($data.tool_name)".ToLowerInvariant()
 if ($tool -eq 'edit' -or $tool -eq 'write') {
-    $p = "$($data.input.path)" -replace '\\', '/'
-    $leaf = ($p -split '/')[-1].ToLowerInvariant()
-    if (($leaf -eq '.env' -or $leaf.StartsWith('.env.')) -and
-        $leaf -ne '.env.example' -and $leaf -ne '.env.sample' -and $leaf -ne '.env.template') {
+    if (Test-BlockedEnvPath "$($data.input.path)") {
         Write-Output '{"action":"block","reason":"security-guard: editing .env files is blocked"}'
         exit 0
     }
@@ -934,10 +1161,7 @@ if ($tool -eq 'apply_patch') {
     $patch = "$($data.input.patch)"
     foreach ($line in ($patch -split "`r?`n")) {
         if ($line -match '^\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s*(.+?)\s*$') {
-            $p = $Matches[1].Trim() -replace '\\', '/'
-            $leaf = ($p -split '/')[-1].ToLowerInvariant()
-            if (($leaf -eq '.env' -or $leaf.StartsWith('.env.')) -and
-                $leaf -ne '.env.example' -and $leaf -ne '.env.sample' -and $leaf -ne '.env.template') {
+            if (Test-BlockedEnvPath $Matches[1]) {
                 Write-Output '{"action":"block","reason":"security-guard: patching .env files is blocked"}'
                 exit 0
             }
@@ -1164,6 +1388,109 @@ mod tests {
             assert!(
                 res.block_reason.is_none(),
                 "expected apply_patch allowed for patch:\n{patch}, got {:?}",
+                res.block_reason
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn security_guard_hook_blocks_path_evasion_json_decoys_and_split_rm_flags() {
+        let dir = tempdir().expect("tempdir");
+        let plugin_dir = install_official_plugin(dir.path(), "security-guard").expect("install");
+        let manifest =
+            PluginManifest::load_from_file(&plugin_dir.join("plugin.toml")).expect("manifest");
+        let mut spec = manifest.hooks[0].clone();
+        spec.timeout_ms = 30_000;
+        let hook = PluginCommandHook::from_spec(
+            &manifest.plugin.id,
+            plugin_dir,
+            dir.path().to_path_buf(),
+            &spec,
+            BTreeMap::new(),
+        )
+        .expect("build guard hook");
+
+        // Normalized .env path evasions on edit & write must all be blocked.
+        for path in [
+            ".env/.",
+            ".env/",
+            ".env/x/..",
+            " .env ",
+            ".ENV",
+            r"sub\.env",
+            r"dir\new\.env",
+        ] {
+            for tool in ["edit", "write"] {
+                let res = hook
+                    .before_tool_call("t1", tool, &json!({"path": path}), &TurnMode::Agent)
+                    .await;
+                assert_eq!(
+                    res.block_reason.as_deref(),
+                    Some("security-guard: editing .env files is blocked"),
+                    "expected {tool} blocked for path `{path}`"
+                );
+            }
+        }
+
+        // Trailing or leading decoy nested object with `"path":"safe.txt"` must not fool extraction.
+        for input in [
+            json!({"path": ".env", "content": "x", "z": {"path": "safe.txt"}}),
+            json!({"z": {"path": "safe.txt"}, "path": ".env", "content": "x"}),
+        ] {
+            let res = hook
+                .before_tool_call("t1", "write", &input, &TurnMode::Agent)
+                .await;
+            assert_eq!(
+                res.block_reason.as_deref(),
+                Some("security-guard: editing .env files is blocked"),
+                "expected decoy JSON blocked for input {input}"
+            );
+        }
+
+        // apply_patch with tab whitespace, Windows backslashes (including `\n` segment), and dot normalization.
+        for patch in [
+            "*** Begin Patch\n*** Update File:\t.env\n@@\n+A=1\n*** End Patch",
+            "*** Begin Patch\n*** Update File: dir\\new\\.env\n@@\n+A=1\n*** End Patch",
+            "*** Begin Patch\n*** Add File: .env/.\n+A=1\n*** End Patch",
+            "*** Begin Patch\n*** Delete File: .env/x/..\n*** End Patch",
+            "*** Begin Patch\n*** Update File: ok.txt\n*** Move to: sub\\.env\n*** End Patch",
+            "*** Begin Patch\n*** Update File:  .ENV \n@@\n+A=1\n*** End Patch",
+        ] {
+            let res = hook
+                .before_tool_call(
+                    "t1",
+                    "apply_patch",
+                    &json!({"patch": patch}),
+                    &TurnMode::Agent,
+                )
+                .await;
+            assert_eq!(
+                res.block_reason.as_deref(),
+                Some("security-guard: patching .env files is blocked"),
+                "expected apply_patch blocked for patch:\n{patch}"
+            );
+        }
+
+        // Split rm -r -f / flags must be blocked.
+        for cmd in ["rm -r -f /", "rm -f -r /*"] {
+            let res = hook
+                .before_tool_call("t1", "bash", &json!({"command": cmd}), &TurnMode::Agent)
+                .await;
+            assert_eq!(
+                res.block_reason.as_deref(),
+                Some("security-guard: destructive rm -rf / command is blocked"),
+                "expected bash blocked for `{cmd}`"
+            );
+        }
+
+        // Safe paths remain allowed.
+        for path in [".env.example", ".env.sample", ".env.template", "src/lib.rs"] {
+            let res = hook
+                .before_tool_call("t1", "edit", &json!({"path": path}), &TurnMode::Agent)
+                .await;
+            assert!(
+                res.block_reason.is_none(),
+                "expected `{path}` allowed, got {:?}",
                 res.block_reason
             );
         }

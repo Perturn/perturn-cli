@@ -665,19 +665,19 @@ impl Tool for BashTool {
             )));
         }
 
+        let sandbox_guard = SandboxProcessGuard::prepare(ctx.sandbox_mode)
+            .map_err(|err| ToolError::Execution(format!("prepare sandbox process guard: {err}")))?;
         let mut child = built
             .command
             .spawn()
             .map_err(|e| ToolError::Execution(format!("spawn shell: {e}")))?;
-        let sandbox_guard = match SandboxProcessGuard::attach(ctx.sandbox_mode, &child) {
-            Ok(guard) => guard,
-            Err(err) => {
-                let _ = child.kill().await;
-                return Err(ToolError::Execution(format!(
-                    "attach sandbox process guard: {err}"
-                )));
-            }
-        };
+        if let Err(err) = sandbox_guard.attach(&mut child) {
+            sandbox_guard.terminate();
+            let _ = child.kill().await;
+            return Err(ToolError::Execution(format!(
+                "attach sandbox process guard: {err}"
+            )));
+        }
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 

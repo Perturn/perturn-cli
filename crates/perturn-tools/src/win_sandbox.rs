@@ -9,7 +9,7 @@ mod imp {
     use std::mem;
     use std::ptr;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
         JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
@@ -27,7 +27,7 @@ mod imp {
     /// Maximum concurrent processes allowed in a `ReadOnly` sandbox job.
     const READ_ONLY_ACTIVE_PROCESS_LIMIT: u32 = 16;
     /// Maximum concurrent processes allowed in `WorkspaceWrite` / `WorkspaceOffline` sandbox jobs.
-    const WORKSPACE_ACTIVE_PROCESS_LIMIT: u32 = 64;
+    const WORKSPACE_ACTIVE_PROCESS_LIMIT: u32 = 128;
 
     /// Safe RAII wrapper owning a Win32 Job Object `HANDLE`.
     ///
@@ -36,7 +36,7 @@ mod imp {
     ///   process exit) atomically terminates the entire process tree.
     /// - `JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION`: prevents modal crash dialogs.
     /// - `JOB_OBJECT_LIMIT_ACTIVE_PROCESS`: caps concurrent descendant processes (16 for
-    ///   `ReadOnly`, 64 for `WorkspaceWrite` / `WorkspaceOffline`).
+    ///   `ReadOnly`, 128 for `WorkspaceWrite` / `WorkspaceOffline`).
     /// - `JOBOBJECT_BASIC_UI_RESTRICTIONS`: blocks clipboard read/write, cross-window UI handle
     ///   access, desktop/display/system-parameter tampering, global atoms, and exit-Windows calls.
     #[derive(Debug)]
@@ -138,8 +138,15 @@ mod imp {
 
         /// Assigns the spawned Tokio child process (and implicitly all future descendants) to this
         /// Win32 Job Object.
-        pub fn assign_child(&self, child: &tokio::process::Child) -> Result<(), String> {
+        ///
+        /// If the child already exited before assignment ran (causing `AssignProcessToJobObject` to
+        /// fail with `ERROR_ACCESS_DENIED` or `raw_handle()` to be `None` while `try_wait()` reports
+        /// `Ok(Some(_))`), returns `Ok(())` so fast-exiting commands do not spuriously fail.
+        pub fn assign_child(&self, child: &mut tokio::process::Child) -> Result<(), String> {
             let Some(child_handle) = child.raw_handle() else {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return Ok(());
+                }
                 return Err(
                     "child process handle is unavailable (process may have already exited)"
                         .to_string(),
@@ -150,9 +157,12 @@ mod imp {
             // duration of this call.
             let ok = unsafe { AssignProcessToJobObject(self.handle, child_handle) };
             if ok == 0 {
+                let err = last_error();
+                if err == ERROR_ACCESS_DENIED && matches!(child.try_wait(), Ok(Some(_))) {
+                    return Ok(());
+                }
                 return Err(format!(
-                    "AssignProcessToJobObject failed (win32 error {})",
-                    last_error()
+                    "AssignProcessToJobObject failed (win32 error {err})"
                 ));
             }
             Ok(())
@@ -171,13 +181,23 @@ mod imp {
         }
 
         /// Terminates every process currently associated with this Job Object with `exit_code`.
-        pub fn terminate(&self, exit_code: u32) {
-            if !self.handle.is_null() {
-                // SAFETY: `self.handle` is a valid Job Object handle owned by `self`.
-                unsafe {
-                    TerminateJobObject(self.handle, exit_code);
+        ///
+        /// Checks the Win32 `BOOL` return value of `TerminateJobObject`, ignoring
+        /// `ERROR_ACCESS_DENIED` (e.g. when the job was already terminated) and returning
+        /// `Err(win32_error)` on unexpected failures.
+        pub fn terminate(&self, exit_code: u32) -> Result<(), u32> {
+            if self.handle.is_null() {
+                return Ok(());
+            }
+            // SAFETY: `self.handle` is a valid Job Object handle owned by `self`.
+            let ok = unsafe { TerminateJobObject(self.handle, exit_code) };
+            if ok == 0 {
+                let err = last_error();
+                if err != ERROR_ACCESS_DENIED {
+                    return Err(err);
                 }
             }
+            Ok(())
         }
     }
 
@@ -219,6 +239,10 @@ mod imp {
         /// Owned Win32 process handle used by integration tests to observe grandchild lifetime.
         struct ObservedProcess(HANDLE);
 
+        // SAFETY: Win32 process kernel handles are thread-safe and owned exclusively by
+        // `ObservedProcess`, which closes the handle once in `Drop`.
+        unsafe impl Send for ObservedProcess {}
+
         impl ObservedProcess {
             fn open(pid: u32) -> Option<Self> {
                 // SAFETY: `OpenProcess` with `PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION`
@@ -246,6 +270,12 @@ mod imp {
                 // SAFETY: `self.0` is a valid process handle owned by `self`.
                 unsafe { WaitForSingleObject(self.0, timeout_ms) == WAIT_OBJECT_0 }
             }
+
+            async fn wait_exit_async(self, timeout_ms: u32) -> bool {
+                tokio::task::spawn_blocking(move || self.wait_exit(timeout_ms))
+                    .await
+                    .expect("join wait_exit blocking task")
+            }
         }
 
         impl Drop for ObservedProcess {
@@ -261,8 +291,11 @@ mod imp {
         }
 
         async fn spawn_parent_and_grandchild() -> (tokio::process::Child, WindowsJobGuard, u32) {
+            let guard = WindowsJobGuard::create(SandboxMode::WorkspaceWrite)
+                .expect("create WindowsJobGuard");
+
             let script = "\
-                $p = Start-Process -FilePath ping.exe -ArgumentList '-n','61','127.0.0.1' -PassThru -WindowStyle Hidden; \
+                $p = Start-Process -FilePath powershell.exe -ArgumentList '-NoLogo','-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60' -PassThru -WindowStyle Hidden; \
                 [Console]::Out.WriteLine($p.Id); \
                 [Console]::Out.Flush(); \
                 Start-Sleep -Seconds 60";
@@ -280,10 +313,8 @@ mod imp {
             .kill_on_drop(true);
 
             let mut child = cmd.spawn().expect("spawn powershell parent");
-            let guard = WindowsJobGuard::create(SandboxMode::WorkspaceWrite)
-                .expect("create WindowsJobGuard");
             guard
-                .assign_child(&child)
+                .assign_child(&mut child)
                 .expect("assign parent process to job object");
             assert!(
                 guard.is_process_in_job(&child),
@@ -307,6 +338,8 @@ mod imp {
 
         #[test]
         fn windows_job_guard_creates_for_all_active_sandbox_modes() {
+            assert!(super::super::is_job_object_available());
+            assert!(super::super::is_job_object_available());
             for mode in [
                 SandboxMode::ReadOnly,
                 SandboxMode::WorkspaceWrite,
@@ -319,22 +352,67 @@ mod imp {
         }
 
         #[tokio::test]
+        async fn windows_job_guard_assign_child_succeeds_for_already_exited_child() {
+            use tokio::io::AsyncReadExt as _;
+
+            let guard = WindowsJobGuard::create(SandboxMode::WorkspaceWrite)
+                .expect("create WindowsJobGuard");
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", "echo fast_exit_ok"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let mut child = cmd.spawn().expect("spawn fast child");
+
+            // Wait for the OS process to exit WITHOUT polling `child.wait()` first so
+            // `child.raw_handle()` is still `Some(...)` and `AssignProcessToJobObject` hits the
+            // real fast-exit `ERROR_ACCESS_DENIED` -> `try_wait()` recovery path.
+            let raw_addr = child.raw_handle().expect("child raw handle before wait") as usize;
+            let exited_in_time = tokio::task::spawn_blocking(move || {
+                let raw_handle = raw_addr as HANDLE;
+                // SAFETY: `raw_handle` remains owned by `child` for the duration of this await.
+                unsafe { WaitForSingleObject(raw_handle, 5_000) == WAIT_OBJECT_0 }
+            })
+            .await
+            .expect("join WaitForSingleObject");
+            assert!(exited_in_time, "fast child should exit promptly");
+
+            guard
+                .assign_child(&mut child)
+                .expect("assign_child should treat already-exited child as Ok(())");
+
+            let mut stdout = child.stdout.take().expect("child stdout");
+            let mut buf = String::new();
+            stdout.read_to_string(&mut buf).await.expect("read stdout");
+            assert!(buf.contains("fast_exit_ok"), "got stdout: {buf:?}");
+
+            let status = child.wait().await.expect("wait fast child after assign");
+            assert!(status.success());
+
+            // Calling `assign_child` again after `child.wait()` (when `raw_handle()` is `None`)
+            // must also remain `Ok(())`.
+            guard
+                .assign_child(&mut child)
+                .expect("assign_child after wait should remain Ok(())");
+        }
+
+        #[tokio::test]
         async fn windows_job_guard_drop_kills_child_and_grandchild() {
             let (mut child, guard, grandchild_pid) = spawn_parent_and_grandchild().await;
             let grandchild =
-                ObservedProcess::open(grandchild_pid).expect("open grandchild ping.exe handle");
+                ObservedProcess::open(grandchild_pid).expect("open grandchild powershell handle");
             assert!(
                 grandchild.is_alive(),
                 "grandchild PID {grandchild_pid} should be running before guard drop"
             );
 
             // Dropping the job guard closes the Job Object handle (`KILL_ON_JOB_CLOSE`), which must
-            // atomically terminate both the PowerShell parent and the `ping.exe` grandchild.
+            // atomically terminate both the PowerShell parent and the sleeper grandchild.
             let drop_started = std::time::Instant::now();
             drop(guard);
 
             assert!(
-                grandchild.wait_exit(5_000),
+                grandchild.wait_exit_async(5_000).await,
                 "grandchild PID {grandchild_pid} did not exit promptly after WindowsJobGuard drop"
             );
             // Note: Win32 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` terminates processes with exit code
@@ -356,16 +434,18 @@ mod imp {
         async fn windows_job_guard_terminate_kills_child_and_grandchild() {
             let (mut child, guard, grandchild_pid) = spawn_parent_and_grandchild().await;
             let grandchild =
-                ObservedProcess::open(grandchild_pid).expect("open grandchild ping.exe handle");
+                ObservedProcess::open(grandchild_pid).expect("open grandchild powershell handle");
             assert!(
                 grandchild.is_alive(),
                 "grandchild PID {grandchild_pid} should be running before terminate()"
             );
 
-            guard.terminate(42);
+            guard
+                .terminate(42)
+                .expect("terminate job object should succeed");
 
             assert!(
-                grandchild.wait_exit(5_000),
+                grandchild.wait_exit_async(5_000).await,
                 "grandchild PID {grandchild_pid} did not exit promptly after terminate()"
             );
             let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
@@ -373,6 +453,10 @@ mod imp {
                 .expect("parent child did not exit promptly after terminate()")
                 .expect("wait parent child");
             assert_eq!(status.code(), Some(42));
+            // Calling terminate a second time on an already-terminated job should remain Ok(()).
+            guard
+                .terminate(42)
+                .expect("repeat terminate should ignore already-terminated job");
             drop(guard);
         }
     }
@@ -380,3 +464,19 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::WindowsJobGuard;
+
+#[cfg(windows)]
+static JOB_OBJECT_AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Returns `true` if the host Windows kernel supports creating and configuring Win32 Job Objects
+/// with extended process limits and basic UI restrictions.
+///
+/// The probe result is cached process-wide via [`std::sync::OnceLock`] so callers like
+/// `detect_sandbox_backend` and `build_windows_sandbox` do not allocate/destroy throwaway kernel
+/// Job Objects on every invocation.
+#[cfg(windows)]
+pub fn is_job_object_available() -> bool {
+    *JOB_OBJECT_AVAILABLE.get_or_init(|| {
+        WindowsJobGuard::create(crate::sandbox::SandboxMode::WorkspaceWrite).is_ok()
+    })
+}

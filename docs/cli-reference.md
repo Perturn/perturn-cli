@@ -31,7 +31,7 @@ A template Homebrew formula is included in [`packaging/homebrew/perturn.rb`](../
 
 ### Build from Source
 
-Requires Rust 1.85+ (`edition = "2024"`):
+Requires Rust 1.88+ (`edition = "2024"`):
 
 ```bash
 git clone https://github.com/Perturn/perturn-cli.git
@@ -103,6 +103,8 @@ perturn [OPTIONS] [COMMAND]
 | `--provider <NAME>` | `PERTURN_PROVIDER` | `perturn` (if logged in) else `openrouter` | Override the active LLM provider (`perturn`, `openai`, `openai-chat`, `anthropic`, `gemini`, `openrouter`, `ollama`, or any custom `[providers.<name>]`). |
 | `--model <ID>` | `PERTURN_MODEL` | provider default | Override the active model identifier (e.g., `auto`, `claude-sonnet-4-20250514`, `gpt-5`, `gemini-2.5-pro`). |
 | `--cwd <DIR>` | — | current directory | Working directory for workspace tools, rules, skills, and git operations. |
+| `--tools <LIST>` | — | all tools | Comma-separated allowlist of built-in tool names to expose (e.g. `web_search,web_fetch`). |
+| `--no-mcp` | — | `false` | Disable MCP servers and RPC plugin processes for this session (declarative plugin hooks such as `security-guard` remain active). |
 
 ---
 
@@ -399,6 +401,8 @@ perturn -p "Summarize recent commits"
 | `PERTURN_EFFORT` | Default reasoning effort override (`off\|low\|medium\|high\|max`). |
 | `PERTURN_SANDBOX` | Default OS shell sandbox mode (`off\|read-only\|workspace-write\|workspace-offline`). |
 | `PERTURN_GRAPHICS` | Override terminal inline image protocol (`auto\|kitty\|iterm2\|sixel\|half-block`). |
+| `PERTURN_CHAT` | When set to a non-empty value, enables lightweight chat mode (disabling workspace plugin hooks/rules and coding tool prompts). |
+| `PERTURN_AUTOMATION` | When set to a non-empty value, runs non-interactively in headless automation mode without launching the TUI. |
 | `OPENROUTER_API_KEY` | API key for the built-in `openrouter` provider. |
 | `ANTHROPIC_API_KEY` | API key for the built-in `anthropic` provider. |
 | `OPENAI_API_KEY` | API key for the built-in `openai` and `openai-chat` providers. |

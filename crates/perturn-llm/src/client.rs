@@ -1,6 +1,7 @@
 //! Unified HTTP streaming LLM client with provider policy enforcement, dynamic header
 //! middleware, OpenRouter attribution, and retry/backoff on transient upstream errors.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -141,14 +142,17 @@ impl HttpLlmClient {
                 Ok(res) => {
                     let status = res.status().as_u16();
                     let retryable = matches!(status, 429 | 500 | 502 | 503 | 504 | 529);
-                    let retry_after_ms = if retryable {
-                        res.headers()
+                    if retryable && attempt < self.max_retries {
+                        let retry_after_ms = res
+                            .headers()
                             .get(reqwest::header::RETRY_AFTER)
                             .and_then(|v| v.to_str().ok())
-                            .and_then(parse_retry_after_ms)
-                    } else {
-                        None
-                    };
+                            .and_then(parse_retry_after_ms);
+                        drop(res);
+                        let delay_ms = compute_retry_delay_ms(attempt, retry_after_ms);
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
                     let msg = res.text().await.unwrap_or_default();
                     let scrubbed = scrub_error_secrets(msg.trim());
                     let summary = if scrubbed.chars().count() > 300 {
@@ -159,11 +163,6 @@ impl HttpLlmClient {
                     } else {
                         scrubbed
                     };
-                    if retryable && attempt < self.max_retries {
-                        let delay_ms = compute_retry_delay_ms(attempt, retry_after_ms);
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        continue;
-                    }
                     return Err(LlmError::HttpStatus {
                         status,
                         message: summary,
@@ -576,9 +575,7 @@ const MAX_BACKOFF_BASE_MS: u64 = 16_000;
 /// Supports both integer delta-seconds (e.g. `Retry-After: 5`) and RFC 7231 IMF-fixdate
 /// HTTP-date timestamps (e.g. `Wed, 21 Oct 2015 07:28:00 GMT`).
 pub(crate) fn parse_retry_after_ms(raw: &str) -> Option<u64> {
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
     parse_retry_after_ms_at(raw, now_secs)
 }
 
@@ -665,17 +662,19 @@ fn parse_http_date_unix_secs(raw: &str) -> Option<u64> {
 }
 
 /// Computes the retry delay in milliseconds: honors a clamped `Retry-After` header when present,
-/// or falls back to capped exponential backoff (`500ms * 2^attempt.min(4)`, max 16s) plus up to
+/// or falls back to capped exponential backoff (`500ms * 2^attempt.min(5)`, max 16s) plus up to
 /// +25% lightweight jitter to prevent thundering herds during parallel `/batch` fan-outs.
 pub(crate) fn compute_retry_delay_ms(attempt: usize, retry_after_ms: Option<u64>) -> u64 {
     if let Some(ms) = retry_after_ms {
         return ms.min(MAX_RETRY_AFTER_MS);
     }
-    let shift = u32::try_from(attempt.min(4)).unwrap_or(4);
+    let shift = u32::try_from(attempt.min(5)).unwrap_or(5);
     let base_ms = (500u64 << shift).min(MAX_BACKOFF_BASE_MS);
     let max_jitter_ms = base_ms / 4;
     base_ms.saturating_add(lightweight_jitter_ms(attempt, max_jitter_ms))
 }
+
+static JITTER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn lightweight_jitter_ms(attempt: usize, max_jitter_ms: u64) -> u64 {
     if max_jitter_ms == 0 {
@@ -684,7 +683,10 @@ fn lightweight_jitter_ms(attempt: usize, max_jitter_ms: u64) -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0u64, |d| u64::from(d.subsec_nanos()));
-    let mut x = nanos ^ ((attempt as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let seq = JITTER_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut x = nanos
+        ^ ((attempt as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        ^ seq.wrapping_mul(0xD1B5_4A32_D192_ED03);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^= x >> 31;
@@ -1195,7 +1197,8 @@ mod tests {
             (2, 2_000),
             (3, 4_000),
             (4, 8_000),
-            (9, 8_000),
+            (5, 16_000),
+            (9, 16_000),
         ];
         for (attempt, base) in expected_bases {
             let max_with_jitter = base + base / 4;
@@ -1207,6 +1210,14 @@ mod tests {
                 );
             }
         }
+
+        // Counter-mixed jitter should vary across rapid consecutive calls even on coarse clocks.
+        let samples: std::collections::HashSet<u64> =
+            (0..16).map(|_| lightweight_jitter_ms(2, 1_000)).collect();
+        assert!(
+            samples.len() > 1,
+            "expected varied jitter values across rapid calls, got {samples:?}"
+        );
     }
 
     #[tokio::test]

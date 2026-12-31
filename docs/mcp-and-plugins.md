@@ -141,24 +141,20 @@ secrets = ["RELEASE_WEBHOOK_URL"]
 [[commands]]
 name = "changelog"
 description = "Draft release notes since the last git tag"
-prompt = """
-Inspect git log since the latest tag and draft concise release notes.
-Focus area: $ARGUMENTS
-"""
+prompt_file = "commands/changelog.md"
 
 [[agents]]
 name = "release-auditor"
 description = "Read-only release readiness checker"
 read_only = true
-system_prompt = "Audit version numbers, tests, and breaking changes without modifying files."
+prompt_file = "agents/release-auditor.md"
 
 [[hooks]]
 # Supported lifecycle events (9):
 #   before_turn | before_tool_call | after_tool_result | after_turn
 #   session_start | pre_compact | post_compact | on_stop | subagent_stop
 event = "before_tool_call"
-command = "python3"
-args = ["hooks/check_tool.py"]
+command = ["python3", "hooks/check_tool.py"]
 timeout_ms = 15000
 ```
 

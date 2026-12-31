@@ -95,6 +95,7 @@ struct TaskEntry {
     status: BackgroundTaskStatus,
     buffer: RingBuffer,
     kill_tx: Option<oneshot::Sender<()>>,
+    sandbox_guard: Option<Arc<SandboxProcessGuard>>,
 }
 
 /// Thread-safe registry of spawned background shell processes with ring-buffered output.
@@ -136,17 +137,19 @@ impl BackgroundTaskManager {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
+        let sandbox_guard = Arc::new(
+            SandboxProcessGuard::prepare(sandbox_mode)
+                .map_err(|err| format!("prepare sandbox process guard: {err}"))?,
+        );
         let mut child = built
             .command
             .spawn()
             .map_err(|e| format!("spawn background command: {e}"))?;
-        let sandbox_guard = match SandboxProcessGuard::attach(sandbox_mode, &child) {
-            Ok(guard) => guard,
-            Err(err) => {
-                let _ = child.start_kill();
-                return Err(format!("attach sandbox process guard: {err}"));
-            }
-        };
+        if let Err(err) = sandbox_guard.attach(&mut child) {
+            sandbox_guard.terminate();
+            let _ = child.start_kill();
+            return Err(format!("attach sandbox process guard: {err}"));
+        }
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
@@ -161,6 +164,7 @@ impl BackgroundTaskManager {
             status: BackgroundTaskStatus::Running,
             buffer: RingBuffer::new(MAX_BUFFER_BYTES),
             kill_tx: Some(kill_tx),
+            sandbox_guard: Some(Arc::clone(&sandbox_guard)),
         }));
 
         self.tasks
@@ -187,8 +191,13 @@ impl BackgroundTaskManager {
                 }
                 _ = &mut kill_rx => {
                     sandbox_guard.terminate();
+                    if let Some(h) = stdout_task {
+                        h.abort();
+                    }
+                    if let Some(h) = stderr_task {
+                        h.abort();
+                    }
                     let _ = child.kill().await;
-                    let _ = child.wait().await;
                     BackgroundTaskStatus::Killed
                 }
             };
@@ -198,6 +207,7 @@ impl BackgroundTaskManager {
                     guard.status = final_status;
                 }
                 guard.kill_tx = None;
+                guard.sandbox_guard = None;
             }
         });
 
@@ -254,14 +264,20 @@ impl BackgroundTaskManager {
         let Some(entry) = entry else {
             return false;
         };
-        let Ok(mut guard) = entry.lock() else {
-            return false;
+        let (sandbox_guard, kill_tx) = {
+            let Ok(mut guard) = entry.lock() else {
+                return false;
+            };
+            if guard.status != BackgroundTaskStatus::Running {
+                return false;
+            }
+            guard.status = BackgroundTaskStatus::Killed;
+            (guard.sandbox_guard.take(), guard.kill_tx.take())
         };
-        if guard.status != BackgroundTaskStatus::Running {
-            return false;
+        if let Some(sandbox_guard) = sandbox_guard {
+            sandbox_guard.terminate();
         }
-        guard.status = BackgroundTaskStatus::Killed;
-        if let Some(tx) = guard.kill_tx.take() {
+        if let Some(tx) = kill_tx {
             let _ = tx.send(());
         }
         true
@@ -275,11 +291,19 @@ impl BackgroundTaskManager {
             .map(|m| m.values().cloned().collect())
             .unwrap_or_default();
         for entry in entries {
-            if let Ok(mut guard) = entry.lock()
-                && guard.status == BackgroundTaskStatus::Running
-            {
-                guard.status = BackgroundTaskStatus::Killed;
-                if let Some(tx) = guard.kill_tx.take() {
+            let to_stop = entry.lock().ok().and_then(|mut guard| {
+                if guard.status == BackgroundTaskStatus::Running {
+                    guard.status = BackgroundTaskStatus::Killed;
+                    Some((guard.sandbox_guard.take(), guard.kill_tx.take()))
+                } else {
+                    None
+                }
+            });
+            if let Some((sandbox_guard, kill_tx)) = to_stop {
+                if let Some(sandbox_guard) = sandbox_guard {
+                    sandbox_guard.terminate();
+                }
+                if let Some(tx) = kill_tx {
                     let _ = tx.send(());
                 }
             }
@@ -575,5 +599,32 @@ mod tests {
         assert!(!out.contains("LEAKED"), "got output: {out:?}");
 
         mgr.kill_all();
+    }
+
+    #[tokio::test]
+    async fn kill_terminates_running_sandboxed_background_task() {
+        let dir = tempdir().expect("tempdir");
+        let mgr = Arc::new(BackgroundTaskManager::new());
+
+        let backend = crate::sandbox::detect_sandbox_backend(SandboxMode::WorkspaceWrite);
+        if backend == SandboxBackend::FallbackUnwrapped {
+            return;
+        }
+
+        let sleep_cmd = if cfg!(windows) {
+            "Start-Sleep -Seconds 60"
+        } else {
+            "sleep 60"
+        };
+        let id = mgr
+            .spawn(sleep_cmd, dir.path(), SandboxMode::WorkspaceWrite)
+            .expect("spawn sandboxed background sleeper");
+        assert_eq!(mgr.status(&id), Some(BackgroundTaskStatus::Running));
+        assert!(mgr.kill(&id));
+        assert_eq!(mgr.status(&id), Some(BackgroundTaskStatus::Killed));
+        assert!(
+            !mgr.kill(&id),
+            "second kill on stopped task must return false"
+        );
     }
 }

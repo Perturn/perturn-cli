@@ -35,7 +35,7 @@ An open-source, high-performance CLI AI coding agent written in Rust for [Pertur
 - **Parallel worktree fan-out (`/batch`) & full worktree management (`perturn worktree`, `/worktree`):** Fan out independent subtasks across isolated `git worktree` agents concurrently with live subagents-strip progress and conflict-safe merge-back, plus first-class `list`/`create`/`diff`/`merge`/`remove`/`prune` worktree management and `-w`/`--worktree [--worktree-name] [--worktree-merge]`.
 - **Native terminal graphics (`/graphics`):** Auto-detected Kitty Graphics APC, iTerm2 OSC 1337, and Sixel DCS inline image rendering (for Ghostty, Kitty, WezTerm, iTerm2, foot) with automatic `tmux`/`screen` safety and universal truecolor half-block (`▀`) fallback.
 - **CI, telemetry & self-update:** Streaming NDJSON (`--mode json`), `--max-turns`, `--max-budget-usd`, `--output-schema`, `--transcript-out`, `Retry-After` jittered backoff, OTLP traces, deterministic `perturn eval`, and SHA-256 verified `perturn update`.
-- **MIT licensed:** `unsafe_code = "deny"` across all 10 crates and strict permissive license checking via `deny.toml`.
+- **MIT licensed:** `unsafe_code = "deny"` across all 10 crates (with two small audited `#[cfg(windows)]` Win32 FFI modules for DPAPI and Job Objects) and strict permissive license checking via `deny.toml`.
 
 ## Installation
 
@@ -116,7 +116,7 @@ perturn --sandbox workspace-offline -p "run cargo test --offline"
 # MCP servers & Perturn MCP Proxy
 perturn mcp list
 perturn mcp tools perturn
-perturn mcp add my-server -- https://mcp.example.com
+perturn mcp add my-server --url https://mcp.example.com
 
 # Plugins (official, GitHub, HTTPS, or local path)
 perturn plugin install official:security-guard

@@ -16,14 +16,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::DateTime;
+use perturn_auth::ApprovalPolicy;
 use perturn_protocol::rpc::{InboundFrame, RpcError, RpcRequest, RpcResponse, error_codes};
 use perturn_protocol::{
     AgentEvent, ApprovalDecision, ApprovalRisk, ContentBlock, FileDiff, Message, ReasoningEffort,
@@ -50,6 +52,8 @@ pub const ACP_PROTOCOL_VERSION: u32 = 1;
 
 const PERMISSION_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const MAX_REVIEW_DIFF_BYTES: usize = 64 * 1024;
+const MAX_LIST_SESSIONS_OFFSET: usize = 10_000;
 
 /// Slash command advertised to ACP clients via `available_commands_update`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +61,7 @@ pub struct AcpSlashCommand {
     pub name: String,
     pub description: String,
     pub input_hint: Option<String>,
+    pub prompt_template: Option<String>,
 }
 
 /// Native Agent Client Protocol (ACP) JSON-RPC 2.0 server wrapping an [`AgentSession`].
@@ -280,7 +285,8 @@ impl AcpTransport {
 /// Bridges core interactive `UiRequest::Approval` prompts to ACP `session/request_permission`.
 struct AcpUiHandler {
     transport: Arc<AcpTransport>,
-    active_session_id: Arc<Mutex<Uuid>>,
+    workspace: PathBuf,
+    active_client_session_id: Arc<Mutex<Uuid>>,
     active_cancel: Arc<Mutex<Option<CancellationToken>>>,
 }
 
@@ -298,7 +304,7 @@ impl UiPromptHandler for AcpUiHandler {
                 diff,
             } => {
                 let session_id = self
-                    .active_session_id
+                    .active_client_session_id
                     .lock()
                     .map_or_else(|_| Uuid::nil(), |g| *g)
                     .to_string();
@@ -310,6 +316,7 @@ impl UiPromptHandler for AcpUiHandler {
                     .unwrap_or_default();
 
                 let params = build_permission_params(
+                    &self.workspace,
                     &session_id,
                     &request_id,
                     &tool_name,
@@ -348,6 +355,7 @@ impl UiPromptHandler for AcpUiHandler {
 
 #[allow(clippy::too_many_arguments)]
 fn build_permission_params(
+    workspace: &Path,
     session_id: &str,
     request_id: &str,
     tool_name: &str,
@@ -387,9 +395,11 @@ fn build_permission_params(
     {
         obj.insert(
             "content".to_string(),
-            Value::Array(build_diff_content_blocks(file_diff)),
+            Value::Array(build_diff_content_blocks(workspace, file_diff)),
         );
-        obj.insert("locations".to_string(), json!([{ "path": file_diff.path }]));
+        if let Some(abs_path) = resolve_acp_diff_path(workspace, &file_diff.path) {
+            obj.insert("locations".to_string(), json!([{ "path": abs_path }]));
+        }
     }
 
     json!({
@@ -449,10 +459,15 @@ enum ActorCmd {
 
 struct ActorState {
     transport: Arc<AcpTransport>,
+    ui_handler: Arc<AcpUiHandler>,
     active_session_id: Arc<Mutex<Uuid>>,
+    active_client_session_id: Arc<Mutex<Uuid>>,
+    client_session_aliases: Arc<Mutex<HashMap<Uuid, Uuid>>>,
+    pending_session_id: Arc<Mutex<Option<Uuid>>>,
     active_mode: Arc<Mutex<TurnMode>>,
     active_cancel: Arc<Mutex<Option<CancellationToken>>>,
     is_working: Arc<AtomicBool>,
+    sandbox_floor: SandboxMode,
     extra_commands: Vec<AcpSlashCommand>,
 }
 
@@ -464,6 +479,7 @@ impl ActorState {
                     let outcome = match session.new_session() {
                         Ok(id) => {
                             set_shared_uuid(&self.active_session_id, id);
+                            set_shared_uuid(&self.active_client_session_id, id);
                             let models = session.list_models().await;
                             let available_commands =
                                 collect_available_commands(&session, &self.extra_commands);
@@ -489,9 +505,12 @@ impl ActorState {
                     mode,
                     reply,
                 } => {
-                    let outcome = match session.switch_session(session_id) {
+                    let internal_id =
+                        resolve_session_alias(session_id, &self.client_session_aliases);
+                    let outcome = match session.switch_session(internal_id) {
                         Ok(()) => {
-                            set_shared_uuid(&self.active_session_id, session_id);
+                            set_shared_uuid(&self.active_session_id, internal_id);
+                            set_shared_uuid(&self.active_client_session_id, session_id);
                             replay_session_history(&self.transport, session_id, session.messages());
                             let models = session.list_models().await;
                             let available_commands =
@@ -524,11 +543,17 @@ impl ActorState {
                     let _ = reply.send(session.model().to_string());
                 }
                 ActorCmd::RunPrompt(turn) => {
-                    self.run_prompt_turn(&mut session, turn).await;
+                    let response = self.run_prompt_turn(&mut session, turn).await;
                     if let Ok(mut g) = self.active_cancel.lock() {
                         *g = None;
                     }
+                    if let Ok(mut g) = self.pending_session_id.lock() {
+                        *g = None;
+                    }
                     self.is_working.store(false, Ordering::SeqCst);
+                    if let Some(resp) = response {
+                        self.transport.send_response(&resp);
+                    }
                 }
                 ActorCmd::Shutdown => {
                     session.notify_stop("acp_shutdown").await;
@@ -538,59 +563,82 @@ impl ActorState {
         }
     }
 
-    async fn run_prompt_turn(&self, session: &mut AgentSession, turn: PromptTurn) {
-        if let Some(target_id) = turn.requested_session_id
-            && target_id != session.session_id()
-        {
-            if let Err(err) = session.switch_session(target_id) {
-                if let Some(id) = turn.req_id {
+    async fn run_prompt_turn(
+        &self,
+        session: &mut AgentSession,
+        turn: PromptTurn,
+    ) -> Option<RpcResponse> {
+        let client_sid_uuid = if let Some(requested_id) = turn.requested_session_id {
+            let resolved_internal =
+                resolve_session_alias(requested_id, &self.client_session_aliases);
+            if resolved_internal != session.session_id() {
+                if let Err(err) = session.switch_session(resolved_internal) {
                     let code = match err {
                         CoreError::Session(SessionError::NotFound(_)) => {
                             error_codes::SESSION_NOT_FOUND
                         }
                         _ => error_codes::INTERNAL_ERROR,
                     };
-                    self.transport
-                        .send_response(&RpcResponse::err(id, RpcError::new(code, err.to_string())));
+                    return turn
+                        .req_id
+                        .map(|id| RpcResponse::err(id, RpcError::new(code, err.to_string())));
                 }
-                return;
+                set_shared_uuid(&self.active_session_id, resolved_internal);
             }
-            set_shared_uuid(&self.active_session_id, target_id);
-        }
+            set_shared_uuid(&self.active_client_session_id, requested_id);
+            requested_id
+        } else {
+            self.active_client_session_id
+                .lock()
+                .map_or_else(|_| session.session_id(), |g| *g)
+        };
 
-        let sid_uuid = session.session_id();
-        let sid = sid_uuid.to_string();
+        let client_sid = client_sid_uuid.to_string();
 
         let (blocks, mode) = match self
-            .try_handle_slash_command(session, &sid, turn.blocks, turn.mode, &turn.cancel)
+            .try_handle_slash_command(
+                session,
+                client_sid_uuid,
+                &client_sid,
+                turn.blocks,
+                turn.mode,
+                &turn.cancel,
+            )
             .await
         {
             SlashCommandOutcome::HandledLocally { text, stop_reason } => {
                 if !text.is_empty() {
                     send_session_update(
                         &self.transport,
-                        &sid,
+                        &client_sid,
                         json!({
                             "sessionUpdate": "agent_message_chunk",
                             "content": { "type": "text", "text": text },
                         }),
                     );
                 }
-                if let Some(id) = turn.req_id {
-                    self.transport
-                        .send_response(&RpcResponse::ok(id, json!({ "stopReason": stop_reason })));
-                }
-                return;
+                return turn
+                    .req_id
+                    .map(|id| RpcResponse::ok(id, json!({ "stopReason": stop_reason })));
             }
             SlashCommandOutcome::RunTurn { blocks, mode } => (blocks, mode),
         };
 
+        let internal_sid_uuid = session.session_id();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
         let fwd_transport = Arc::clone(&self.transport);
         let fwd_store = Arc::clone(session.store());
-        let fwd_sid = sid.clone();
+        let fwd_workspace = session.workspace().to_path_buf();
+        let fwd_sid = client_sid.clone();
         let forwarder = tokio::spawn(async move {
-            forward_turn_events(ev_rx, &fwd_transport, &fwd_sid, Some((fwd_store, sid_uuid))).await
+            forward_turn_events(
+                ev_rx,
+                &fwd_transport,
+                &fwd_sid,
+                &fwd_workspace,
+                Some((fwd_store, internal_sid_uuid)),
+            )
+            .await
         });
 
         let outcome = session
@@ -599,35 +647,28 @@ impl ActorState {
         drop(ev_tx);
         let saw_aborted = forwarder.await.unwrap_or(false);
 
-        if let Some(id) = turn.req_id {
-            match outcome {
-                Ok(_) => {
-                    let stop_reason = if saw_aborted || turn.cancel.is_cancelled() {
-                        "cancelled"
-                    } else {
-                        "end_turn"
-                    };
-                    self.transport
-                        .send_response(&RpcResponse::ok(id, json!({ "stopReason": stop_reason })));
-                }
-                Err(CoreError::Aborted) => {
-                    self.transport
-                        .send_response(&RpcResponse::ok(id, json!({ "stopReason": "cancelled" })));
-                }
-                Err(err) => {
-                    self.transport.send_response(&RpcResponse::err(
-                        id,
-                        RpcError::new(error_codes::INTERNAL_ERROR, err.to_string()),
-                    ));
-                }
+        turn.req_id.map(|id| match outcome {
+            Ok(_) => {
+                let stop_reason = if saw_aborted || turn.cancel.is_cancelled() {
+                    "cancelled"
+                } else {
+                    "end_turn"
+                };
+                RpcResponse::ok(id, json!({ "stopReason": stop_reason }))
             }
-        }
+            Err(CoreError::Aborted) => RpcResponse::ok(id, json!({ "stopReason": "cancelled" })),
+            Err(err) => RpcResponse::err(
+                id,
+                RpcError::new(error_codes::INTERNAL_ERROR, err.to_string()),
+            ),
+        })
     }
 
     #[allow(clippy::too_many_lines)]
     async fn try_handle_slash_command(
         &self,
         session: &mut AgentSession,
+        client_sid_uuid: Uuid,
         sid: &str,
         mut blocks: Vec<ContentBlock>,
         mode: TurnMode,
@@ -673,7 +714,7 @@ impl ActorState {
                 }
             }
             "sandbox" => {
-                let text = handle_sandbox_slash(session, args);
+                let text = handle_sandbox_slash(session, self.sandbox_floor, args);
                 SlashCommandOutcome::HandledLocally {
                     text,
                     stop_reason: "end_turn",
@@ -708,25 +749,32 @@ impl ActorState {
                     stop_reason: "end_turn",
                 }
             }
-            "clear" => match session.new_session() {
-                Ok(new_id) => {
-                    set_shared_uuid(&self.active_session_id, new_id);
-                    SlashCommandOutcome::HandledLocally {
-                        text: format!("Started fresh session #{}.", &new_id.to_string()[..8]),
-                        stop_reason: "end_turn",
+            "clear" => {
+                let old_internal = session.session_id();
+                match session.new_session() {
+                    Ok(new_id) => {
+                        record_clear_alias(
+                            client_sid_uuid,
+                            old_internal,
+                            new_id,
+                            &self.client_session_aliases,
+                        );
+                        set_shared_uuid(&self.active_session_id, new_id);
+                        emit_plan_update(&self.transport, sid, &[]);
+                        SlashCommandOutcome::HandledLocally {
+                            text: format!("Started fresh session #{}.", &new_id.to_string()[..8]),
+                            stop_reason: "end_turn",
+                        }
                     }
+                    Err(err) => SlashCommandOutcome::HandledLocally {
+                        text: format!("Failed to start fresh session: {err}"),
+                        stop_reason: "end_turn",
+                    },
                 }
-                Err(err) => SlashCommandOutcome::HandledLocally {
-                    text: format!("Failed to start fresh session: {err}"),
-                    stop_reason: "end_turn",
-                },
-            },
+            }
             "worktree" => {
-                let text = handle_worktree_slash(session.workspace(), args).await;
-                SlashCommandOutcome::HandledLocally {
-                    text,
-                    stop_reason: "end_turn",
-                }
+                self.handle_worktree_slash(session, &mode, args, cancel)
+                    .await
             }
             "init" => {
                 let expanded = "Inspect this repository (README, build manifests, directory layout, tests, and linters) and create or update a concise `AGENTS.md` at the workspace root documenting the project overview, key directories, build/test/lint commands, and coding conventions. Keep it practical and under 120 lines.".to_string();
@@ -734,18 +782,53 @@ impl ActorState {
                 SlashCommandOutcome::RunTurn { blocks, mode }
             }
             "review" => {
-                let diff_target = args.split_whitespace().next();
-                let diff_cmd = match diff_target {
-                    Some(base) => format!("git diff {base}...HEAD"),
-                    None => "git status --short && git diff".to_string(),
+                let trimmed = args.trim();
+                let base_ref = if trimmed.is_empty() {
+                    None
+                } else {
+                    match validate_git_ref(trimmed) {
+                        Ok(valid) => Some(valid.to_string()),
+                        Err(err) => {
+                            return SlashCommandOutcome::HandledLocally {
+                                text: format!("Invalid /review ref: {err}"),
+                                stop_reason: "end_turn",
+                            };
+                        }
+                    }
                 };
-                let expanded = format!(
-                    "Run `{diff_cmd}` and provide a concise code review of the changes: highlight bugs, security issues, edge cases, or missing tests with exact file paths and line numbers."
-                );
-                blocks[0] = ContentBlock::Text { text: expanded };
-                SlashCommandOutcome::RunTurn {
-                    blocks,
-                    mode: TurnMode::Ask,
+                match collect_review_diff(session.workspace(), base_ref.as_deref(), cancel).await {
+                    ReviewDiffOutcome::Cancelled => SlashCommandOutcome::HandledLocally {
+                        text: String::new(),
+                        stop_reason: "cancelled",
+                    },
+                    ReviewDiffOutcome::Error(err) => SlashCommandOutcome::HandledLocally {
+                        text: format!("Failed to collect git diff for review: {err}"),
+                        stop_reason: "end_turn",
+                    },
+                    ReviewDiffOutcome::Collected {
+                        diff_cmd,
+                        status_output,
+                        diff_output,
+                    } => {
+                        let status_body = if status_output.trim().is_empty() {
+                            "(clean working tree)"
+                        } else {
+                            status_output.trim_end()
+                        };
+                        let diff_body = if diff_output.trim().is_empty() {
+                            "(no diff output)"
+                        } else {
+                            diff_output.trim_end()
+                        };
+                        let expanded = format!(
+                            "Provide a concise code review of the changes from `{diff_cmd}`: highlight bugs, security issues, edge cases, or missing tests with exact file paths and line numbers.\n\n### git status --short\n```text\n{status_body}\n```\n\n### {diff_cmd}\n```diff\n{diff_body}\n```"
+                        );
+                        blocks[0] = ContentBlock::Text { text: expanded };
+                        SlashCommandOutcome::RunTurn {
+                            blocks,
+                            mode: TurnMode::Ask,
+                        }
+                    }
                 }
             }
             "batch" => {
@@ -777,7 +860,8 @@ impl ActorState {
                 if let Some(skill) = session.rules().find_skill(cmd_name) {
                     let skill_name = skill.name.clone();
                     match session.rules().load_skill_body(&skill_name) {
-                        Ok(body) => {
+                        Ok(raw_body) => {
+                            let body = strip_yaml_frontmatter(&raw_body).trim();
                             let trimmed_args = args.trim();
                             let expanded = if trimmed_args.is_empty() {
                                 format!("Follow this skill (`{skill_name}`):\n\n{body}")
@@ -794,10 +878,145 @@ impl ActorState {
                             stop_reason: "end_turn",
                         },
                     }
+                } else if let Some(tpl) = self
+                    .extra_commands
+                    .iter()
+                    .find(|c| {
+                        c.name
+                            .trim()
+                            .trim_start_matches('/')
+                            .eq_ignore_ascii_case(cmd_name)
+                    })
+                    .and_then(|c| c.prompt_template.as_deref())
+                {
+                    let trimmed_args = args.trim();
+                    let expanded = if tpl.contains("$ARGUMENTS") {
+                        tpl.replace("$ARGUMENTS", trimmed_args)
+                    } else if !trimmed_args.is_empty() {
+                        format!("{tpl}\n\n{trimmed_args}")
+                    } else {
+                        tpl.to_string()
+                    };
+                    blocks[0] = ContentBlock::Text { text: expanded };
+                    SlashCommandOutcome::RunTurn { blocks, mode }
                 } else {
                     SlashCommandOutcome::RunTurn { blocks, mode }
                 }
             }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_worktree_slash(
+        &self,
+        session: &AgentSession,
+        mode: &TurnMode,
+        args: &str,
+        cancel: &CancellationToken,
+    ) -> SlashCommandOutcome {
+        let parts: Vec<String> = args.split_whitespace().map(ToString::to_string).collect();
+        let subcmd = parts.first().map(String::as_str);
+        let is_mutating = matches!(subcmd, Some("merge" | "remove" | "rm" | "delete" | "prune"));
+
+        if is_mutating {
+            let subcmd_label = subcmd.unwrap_or("worktree");
+            if !matches!(mode, TurnMode::Agent) {
+                return SlashCommandOutcome::HandledLocally {
+                    text: format!(
+                        "Refused: `/worktree {subcmd_label}` requires Agent mode (current mode: {}).",
+                        mode_id(mode)
+                    ),
+                    stop_reason: "end_turn",
+                };
+            }
+            if session.sandbox_mode() == SandboxMode::ReadOnly {
+                return SlashCommandOutcome::HandledLocally {
+                    text: format!(
+                        "Refused: `/worktree {subcmd_label}` is disallowed under read-only sandbox."
+                    ),
+                    stop_reason: "end_turn",
+                };
+            }
+            if matches!(subcmd, Some("merge")) && parts.get(1).is_none() {
+                return SlashCommandOutcome::HandledLocally {
+                    text: "Usage: /worktree merge <branch-or-name> [--remove]".to_string(),
+                    stop_reason: "end_turn",
+                };
+            }
+            if matches!(subcmd, Some("remove" | "rm" | "delete")) && parts.get(1).is_none() {
+                return SlashCommandOutcome::HandledLocally {
+                    text: "Usage: /worktree remove <branch-or-name>".to_string(),
+                    stop_reason: "end_turn",
+                };
+            }
+            if matches!(subcmd, Some("merge")) {
+                let ws_check = session.workspace().to_path_buf();
+                let is_primary =
+                    tokio::task::spawn_blocking(move || workspace_is_primary_checkout(&ws_check))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("worktree check failed: {e}")));
+                match is_primary {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return SlashCommandOutcome::HandledLocally {
+                            text: "Refused: `/worktree merge` can only run from the primary repository checkout."
+                                .to_string(),
+                            stop_reason: "end_turn",
+                        };
+                    }
+                    Err(err) => {
+                        return SlashCommandOutcome::HandledLocally {
+                            text: format!("Worktree merge failed: {err}"),
+                            stop_reason: "end_turn",
+                        };
+                    }
+                }
+            }
+
+            if session.approval_policy() != ApprovalPolicy::FullAuto {
+                let req_id = format!("worktree-{}", Uuid::new_v4().simple());
+                let cmd_display = format!("/worktree {}", args.trim());
+                let response = self
+                    .ui_handler
+                    .prompt(UiRequest::Approval {
+                        request_id: req_id,
+                        tool_name: "worktree".to_string(),
+                        title: format!("Run /worktree {subcmd_label}"),
+                        summary: format!("Execute mutating git worktree command: {cmd_display}"),
+                        risk: ApprovalRisk::High,
+                        command: Some(cmd_display),
+                        diff: None,
+                    })
+                    .await;
+                if cancel.is_cancelled() {
+                    return SlashCommandOutcome::HandledLocally {
+                        text: String::new(),
+                        stop_reason: "cancelled",
+                    };
+                }
+                let allowed = matches!(
+                    response,
+                    Some(UiResponse::Approval {
+                        decision: ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession,
+                        ..
+                    })
+                );
+                if !allowed {
+                    return SlashCommandOutcome::HandledLocally {
+                        text: format!("Worktree {subcmd_label} cancelled: permission denied."),
+                        stop_reason: "end_turn",
+                    };
+                }
+            }
+        }
+
+        let ws = session.workspace().to_path_buf();
+        let text = tokio::task::spawn_blocking(move || run_worktree_slash_blocking(&ws, &parts))
+            .await
+            .unwrap_or_else(|e| format!("Worktree command failed: {e}"));
+        SlashCommandOutcome::HandledLocally {
+            text,
+            stop_reason: "end_turn",
         }
     }
 }
@@ -839,27 +1058,39 @@ where
     });
 
     let workspace = session.workspace().to_path_buf();
+    let sandbox_floor = session.sandbox_mode();
+    let initial_session_id = session.session_id();
     let store = Arc::clone(session.store());
     let transport = Arc::new(AcpTransport::new(out_tx));
-    let active_session_id = Arc::new(Mutex::new(session.session_id()));
+    let active_session_id = Arc::new(Mutex::new(initial_session_id));
+    let active_client_session_id = Arc::new(Mutex::new(initial_session_id));
+    let client_session_aliases: Arc<Mutex<HashMap<Uuid, Uuid>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let pending_session_id: Arc<Mutex<Option<Uuid>>> = Arc::new(Mutex::new(None));
     let active_mode = Arc::new(Mutex::new(initial_mode));
     let active_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
     let is_working = Arc::new(AtomicBool::new(false));
 
     let ui_handler = Arc::new(AcpUiHandler {
         transport: Arc::clone(&transport),
-        active_session_id: Arc::clone(&active_session_id),
+        workspace: workspace.clone(),
+        active_client_session_id: Arc::clone(&active_client_session_id),
         active_cancel: Arc::clone(&active_cancel),
     });
-    session.set_ui_handler(Some(ui_handler));
+    session.set_ui_handler(Some(Arc::clone(&ui_handler) as Arc<dyn UiPromptHandler>));
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ActorCmd>();
     let actor_state = ActorState {
         transport: Arc::clone(&transport),
+        ui_handler,
         active_session_id: Arc::clone(&active_session_id),
+        active_client_session_id: Arc::clone(&active_client_session_id),
+        client_session_aliases: Arc::clone(&client_session_aliases),
+        pending_session_id: Arc::clone(&pending_session_id),
         active_mode: Arc::clone(&active_mode),
         active_cancel: Arc::clone(&active_cancel),
         is_working: Arc::clone(&is_working),
+        sandbox_floor,
         extra_commands,
     };
     let actor_task = tokio::spawn(actor_state.run(session, cmd_rx));
@@ -870,6 +1101,9 @@ where
         workspace: &workspace,
         store: &store,
         active_session_id: &active_session_id,
+        active_client_session_id: &active_client_session_id,
+        client_session_aliases: &client_session_aliases,
+        pending_session_id: &pending_session_id,
         active_mode: &active_mode,
         active_cancel: &active_cancel,
         is_working: &is_working,
@@ -942,10 +1176,12 @@ async fn forward_turn_events(
     mut ev_rx: mpsc::UnboundedReceiver<AgentEvent>,
     transport: &AcpTransport,
     session_id: &str,
+    workspace: &Path,
     session_store: Option<(Arc<SqliteSessionStore>, Uuid)>,
 ) -> bool {
     let mut saw_aborted = false;
     let mut started_tools: HashSet<String> = HashSet::new();
+    let mut finished_subagents: HashSet<String> = HashSet::new();
     let mut tool_names: HashMap<String, String> = HashMap::new();
     let mut todo_progress_buf: HashMap<String, String> = HashMap::new();
 
@@ -1015,9 +1251,7 @@ async fn forward_turn_events(
                 if tool_names.get(&tool_use_id).map(String::as_str) == Some("todo") {
                     let entry = todo_progress_buf.entry(tool_use_id).or_default();
                     entry.push_str(&chunk);
-                    if let Some(plan_entries) = parse_plan_entries_from_str(entry)
-                        && !plan_entries.is_empty()
-                    {
+                    if let Some(plan_entries) = parse_plan_entries_from_str(entry) {
                         emit_plan_update(transport, session_id, &plan_entries);
                     }
                 }
@@ -1034,6 +1268,7 @@ async fn forward_turn_events(
                 emit_tool_finished_update(
                     transport,
                     session_id,
+                    workspace,
                     &mut started_tools,
                     &tool_use_id,
                     &name,
@@ -1052,7 +1287,6 @@ async fn forward_turn_events(
                         emit_plan_update(transport, session_id, &plan_entries);
                     } else if let Some(buf) = progress_text.as_deref()
                         && let Some(plan_entries) = parse_plan_entries_from_str(buf)
-                        && !plan_entries.is_empty()
                     {
                         emit_plan_update(transport, session_id, &plan_entries);
                     }
@@ -1068,6 +1302,7 @@ async fn forward_turn_events(
                     transport,
                     session_id,
                     &mut started_tools,
+                    &mut finished_subagents,
                     &subagent_id,
                     &label,
                     status,
@@ -1109,6 +1344,7 @@ async fn forward_turn_events(
 fn emit_tool_finished_update(
     transport: &AcpTransport,
     session_id: &str,
+    workspace: &Path,
     started_tools: &mut HashSet<String>,
     tool_use_id: &str,
     name: &str,
@@ -1134,8 +1370,10 @@ fn emit_tool_finished_update(
     let mut content = Vec::new();
     let mut locations = Vec::new();
     let raw_output = if let Some(file_diff) = diff {
-        locations.push(json!({ "path": file_diff.path }));
-        content.extend(build_diff_content_blocks(file_diff));
+        if let Some(abs_path) = resolve_acp_diff_path(workspace, &file_diff.path) {
+            locations.push(json!({ "path": abs_path }));
+        }
+        content.extend(build_diff_content_blocks(workspace, file_diff));
         json!({
             "addedLines": file_diff.added_lines,
             "removedLines": file_diff.removed_lines,
@@ -1184,20 +1422,36 @@ fn emit_tool_finished_update(
     send_session_update(transport, session_id, update);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_subagent_progress_update(
     transport: &AcpTransport,
     session_id: &str,
     started_tools: &mut HashSet<String>,
+    finished_subagents: &mut HashSet<String>,
     subagent_id: &str,
     label: &str,
     status: SubagentStatus,
     detail: &str,
 ) {
-    let tool_call_id = if subagent_id.starts_with("subagent:") {
-        subagent_id.to_string()
+    let trimmed_id = subagent_id.trim();
+    let tool_call_id = if trimmed_id.is_empty() || trimmed_id == "subagent:" {
+        format!("subagent:{}", Uuid::new_v4())
+    } else if trimmed_id.starts_with("subagent:") {
+        trimmed_id.to_string()
     } else {
-        format!("subagent:{subagent_id}")
+        format!("subagent:{trimmed_id}")
     };
+
+    let acp_status = match status {
+        SubagentStatus::Starting | SubagentStatus::Running => "in_progress",
+        SubagentStatus::Done => "completed",
+        SubagentStatus::Error | SubagentStatus::Aborted => "failed",
+    };
+    let is_terminal = acp_status != "in_progress";
+    if !is_terminal && finished_subagents.contains(&tool_call_id) {
+        return;
+    }
+
     let kind = if label.starts_with("wt:") {
         "execute"
     } else {
@@ -1207,11 +1461,6 @@ fn emit_subagent_progress_update(
         tool_call_id.clone()
     } else {
         label.to_string()
-    };
-    let acp_status = match status {
-        SubagentStatus::Starting | SubagentStatus::Running => "in_progress",
-        SubagentStatus::Done => "completed",
-        SubagentStatus::Error | SubagentStatus::Aborted => "failed",
     };
 
     let first_seen = started_tools.insert(tool_call_id.clone());
@@ -1229,7 +1478,10 @@ fn emit_subagent_progress_update(
         );
     }
 
-    let is_terminal = acp_status != "in_progress";
+    if is_terminal {
+        finished_subagents.insert(tool_call_id.clone());
+    }
+
     if !first_seen || is_terminal || !detail.trim().is_empty() {
         let mut update = json!({
             "sessionUpdate": "tool_call_update",
@@ -1276,6 +1528,9 @@ struct DispatchCtx<'a> {
     workspace: &'a Path,
     store: &'a Arc<SqliteSessionStore>,
     active_session_id: &'a Arc<Mutex<Uuid>>,
+    active_client_session_id: &'a Arc<Mutex<Uuid>>,
+    client_session_aliases: &'a Arc<Mutex<HashMap<Uuid, Uuid>>>,
+    pending_session_id: &'a Arc<Mutex<Option<Uuid>>>,
     active_mode: &'a Arc<Mutex<TurnMode>>,
     active_cancel: &'a Arc<Mutex<Option<CancellationToken>>>,
     is_working: &'a Arc<AtomicBool>,
@@ -1329,7 +1584,13 @@ async fn handle_inbound_request(req: &RpcRequest, ctx: &DispatchCtx<'_>) -> bool
         "session/cancel" => {
             let parsed: Result<CancelParams, RpcError> = parse_params(&req.params);
             match parsed.and_then(|p| {
-                validate_active_session_id(p.session_id.as_deref(), ctx.active_session_id)
+                validate_active_session_id(
+                    p.session_id.as_deref(),
+                    ctx.active_session_id,
+                    ctx.active_client_session_id,
+                    ctx.client_session_aliases,
+                    Some(ctx.pending_session_id),
+                )
             }) {
                 Ok(_) => {
                     cancel_active_turn(ctx.active_cancel);
@@ -1423,6 +1684,9 @@ fn dispatch_prompt(req: &RpcRequest, ctx: &DispatchCtx<'_>) {
     if let Ok(mut g) = ctx.active_cancel.lock() {
         *g = Some(cancel.clone());
     }
+    if let Ok(mut g) = ctx.pending_session_id.lock() {
+        *g = requested_session_id;
+    }
     let mode = ctx
         .active_mode
         .lock()
@@ -1439,6 +1703,12 @@ fn dispatch_prompt(req: &RpcRequest, ctx: &DispatchCtx<'_>) {
         }))
         .is_err()
     {
+        if let Ok(mut g) = ctx.active_cancel.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = ctx.pending_session_id.lock() {
+            *g = None;
+        }
         ctx.is_working.store(false, Ordering::SeqCst);
         send_optional_err(
             ctx.transport,
@@ -1476,7 +1746,7 @@ async fn handle_sync_request(req: &RpcRequest, ctx: &DispatchCtx<'_>) -> Result<
             "authMethods": [],
         })),
         "authenticate" => Ok(json!({})),
-        "session/list" => handle_list_sessions(&req.params, ctx),
+        "session/list" => handle_list_sessions(&req.params, ctx).await,
         "session/set_mode" => handle_set_mode(&req.params, ctx),
         "session/set_model" => handle_set_model(&req.params, ctx).await,
         other => Err(RpcError::new(
@@ -1486,10 +1756,16 @@ async fn handle_sync_request(req: &RpcRequest, ctx: &DispatchCtx<'_>) -> Result<
     }
 }
 
-fn handle_list_sessions(params: &Value, ctx: &DispatchCtx<'_>) -> Result<Value, RpcError> {
+async fn handle_list_sessions(params: &Value, ctx: &DispatchCtx<'_>) -> Result<Value, RpcError> {
     let parsed: ListSessionsParams = parse_params(params)?;
     if let Some(raw_cwd) = parsed.cwd.as_deref() {
         validate_acp_cwd(raw_cwd, ctx.workspace)?;
+    }
+    if parsed.limit == Some(0) {
+        return Err(RpcError::new(
+            error_codes::INVALID_PARAMS,
+            "limit must be at least 1",
+        ));
     }
     let limit = parsed.limit.unwrap_or(50).clamp(1, 200);
     let offset = match parsed.cursor.as_deref() {
@@ -1501,12 +1777,47 @@ fn handle_list_sessions(params: &Value, ctx: &DispatchCtx<'_>) -> Result<Value, 
         })?,
         _ => 0,
     };
+    if offset > MAX_LIST_SESSIONS_OFFSET {
+        return Err(RpcError::new(
+            error_codes::INVALID_PARAMS,
+            format!("pagination cursor offset {offset} exceeds maximum {MAX_LIST_SESSIONS_OFFSET}"),
+        ));
+    }
     let fetch_limit = offset.saturating_add(limit).saturating_add(1);
-    let workspace_str = ctx.workspace.to_string_lossy().into_owned();
-    let all = ctx
-        .store
-        .list_sessions(Some(&workspace_str), fetch_limit)
-        .map_err(|e| RpcError::new(error_codes::INTERNAL_ERROR, e.to_string()))?;
+    let store = Arc::clone(ctx.store);
+    let workspace_variants = workspace_path_variants(ctx.workspace);
+    let all = tokio::task::spawn_blocking(move || {
+        if workspace_variants.len() <= 1 {
+            let ws = workspace_variants.first().map(String::as_str);
+            return store.list_sessions(ws, fetch_limit);
+        }
+        let mut seen = HashSet::new();
+        let mut combined = Vec::new();
+        for variant in &workspace_variants {
+            let rows = store.list_sessions(Some(variant.as_str()), fetch_limit)?;
+            for row in rows {
+                if seen.insert(row.id) {
+                    combined.push(row);
+                }
+            }
+        }
+        combined.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        combined.truncate(fetch_limit);
+        Ok(combined)
+    })
+    .await
+    .map_err(|e| {
+        RpcError::new(
+            error_codes::INTERNAL_ERROR,
+            format!("list_sessions task failed: {e}"),
+        )
+    })?
+    .map_err(|e| RpcError::new(error_codes::INTERNAL_ERROR, e.to_string()))?;
 
     let page_slice = all.get(offset..).unwrap_or(&[]);
     let has_more = page_slice.len() > limit;
@@ -1597,8 +1908,19 @@ async fn handle_load_session(
 
 fn handle_set_mode(params: &Value, ctx: &DispatchCtx<'_>) -> Result<Value, RpcError> {
     let parsed: SetModeParams = parse_params(params)?;
-    let active_id =
-        validate_active_session_id(parsed.session_id.as_deref(), ctx.active_session_id)?;
+    if ctx.is_working.load(Ordering::SeqCst) {
+        return Err(RpcError::new(
+            error_codes::TURN_BUSY,
+            "cannot change mode while a prompt turn is active",
+        ));
+    }
+    let client_id = validate_active_session_id(
+        parsed.session_id.as_deref(),
+        ctx.active_session_id,
+        ctx.active_client_session_id,
+        ctx.client_session_aliases,
+        None,
+    )?;
     let mode = parse_mode_id(&parsed.mode_id).ok_or_else(|| {
         RpcError::new(
             error_codes::INVALID_PARAMS,
@@ -1612,7 +1934,7 @@ fn handle_set_mode(params: &Value, ctx: &DispatchCtx<'_>) -> Result<Value, RpcEr
     if let Ok(mut g) = ctx.active_mode.lock() {
         *g = mode;
     }
-    let sid = active_id.to_string();
+    let sid = client_id.to_string();
     send_session_update(
         ctx.transport,
         &sid,
@@ -1632,6 +1954,13 @@ async fn handle_set_model(params: &Value, ctx: &DispatchCtx<'_>) -> Result<Value
             "cannot change model while a prompt turn is active",
         ));
     }
+    let _ = validate_active_session_id(
+        parsed.session_id.as_deref(),
+        ctx.active_session_id,
+        ctx.active_client_session_id,
+        ctx.client_session_aliases,
+        None,
+    )?;
     let trimmed = parsed.model_id.trim();
     if trimmed.is_empty() {
         return Err(RpcError::new(
@@ -1702,7 +2031,6 @@ struct SetModeParams {
 #[derive(Debug, Deserialize)]
 struct SetModelParams {
     #[serde(default, rename = "sessionId")]
-    #[allow(dead_code)]
     session_id: Option<String>,
     #[serde(rename = "modelId", alias = "model")]
     model_id: String,
@@ -1782,13 +2110,43 @@ fn validate_acp_cwd(raw: &str, workspace: &Path) -> Result<(), RpcError> {
     Ok(())
 }
 
+fn resolve_session_alias(id: Uuid, aliases: &Arc<Mutex<HashMap<Uuid, Uuid>>>) -> Uuid {
+    aliases
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&id).copied())
+        .unwrap_or(id)
+}
+
+fn record_clear_alias(
+    client_id: Uuid,
+    old_internal: Uuid,
+    new_internal: Uuid,
+    aliases: &Arc<Mutex<HashMap<Uuid, Uuid>>>,
+) {
+    if let Ok(mut map) = aliases.lock() {
+        for target in map.values_mut() {
+            if *target == old_internal {
+                *target = new_internal;
+            }
+        }
+        map.insert(client_id, new_internal);
+    }
+}
+
 fn validate_active_session_id(
     requested: Option<&str>,
     active_session_id: &Arc<Mutex<Uuid>>,
+    active_client_session_id: &Arc<Mutex<Uuid>>,
+    client_session_aliases: &Arc<Mutex<HashMap<Uuid, Uuid>>>,
+    pending_session_id: Option<&Arc<Mutex<Option<Uuid>>>>,
 ) -> Result<Uuid, RpcError> {
-    let active = active_session_id
+    let active_internal = active_session_id
         .lock()
         .map_or_else(|_| Uuid::nil(), |g| *g);
+    let active_client = active_client_session_id
+        .lock()
+        .map_or_else(|_| active_internal, |g| *g);
     if let Some(raw) = requested
         && !raw.trim().is_empty()
     {
@@ -1798,14 +2156,59 @@ fn validate_active_session_id(
                 format!("invalid sessionId UUID '{raw}': {e}"),
             )
         })?;
-        if parsed != active {
+        let resolved = resolve_session_alias(parsed, client_session_aliases);
+        let matches_active =
+            resolved == active_internal || parsed == active_internal || parsed == active_client;
+        let matches_pending = pending_session_id
+            .and_then(|slot| slot.lock().ok().and_then(|g| *g))
+            .is_some_and(|pending| {
+                parsed == pending
+                    || resolved == resolve_session_alias(pending, client_session_aliases)
+            });
+        if !matches_active && !matches_pending {
             return Err(RpcError::new(
                 error_codes::SESSION_NOT_FOUND,
                 format!("session '{parsed}' is not the active session"),
             ));
         }
+        return Ok(parsed);
     }
-    Ok(active)
+    Ok(active_client)
+}
+
+fn workspace_path_variants(workspace: &Path) -> Vec<String> {
+    let mut variants = Vec::new();
+    let raw = workspace.to_string_lossy().into_owned();
+    variants.push(raw);
+    if let Ok(canon) = workspace.canonicalize() {
+        let canon_str = canon.to_string_lossy().into_owned();
+        if !variants.contains(&canon_str) {
+            variants.push(canon_str.clone());
+        }
+        #[cfg(windows)]
+        if let Some(stripped) = canon_str.strip_prefix(r"\\?\") {
+            let stripped_owned = stripped.to_string();
+            if !variants.contains(&stripped_owned) {
+                variants.push(stripped_owned);
+            }
+        }
+    }
+    variants
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+fn workspace_is_primary_checkout(workspace: &Path) -> Result<bool, String> {
+    let entries = crate::worktree::list_worktrees(workspace)?;
+    let Some(main_entry) = entries.first() else {
+        return Err("no git worktrees found".to_string());
+    };
+    Ok(paths_match(workspace, &main_entry.path))
 }
 
 fn parse_params<T: DeserializeOwned>(params: &Value) -> Result<T, RpcError> {
@@ -1930,46 +2333,55 @@ fn builtin_acp_commands() -> Vec<AcpSlashCommand> {
             name: "init".to_string(),
             description: "Inspect the workspace and create or update AGENTS.md".to_string(),
             input_hint: None,
+            prompt_template: None,
         },
         AcpSlashCommand {
             name: "review".to_string(),
             description: "Review git diff for bugs, security issues, and missing tests".to_string(),
             input_hint: Some("[ref]".to_string()),
+            prompt_template: None,
         },
         AcpSlashCommand {
             name: "compact".to_string(),
             description: "Compact older conversation history to free context".to_string(),
             input_hint: None,
+            prompt_template: None,
         },
         AcpSlashCommand {
             name: "effort".to_string(),
             description: "Set reasoning effort / thinking budget".to_string(),
             input_hint: Some("off|low|medium|high|max".to_string()),
+            prompt_template: None,
         },
         AcpSlashCommand {
             name: "sandbox".to_string(),
             description: "Set OS shell command sandbox mode".to_string(),
             input_hint: Some("off|read-only|workspace-write|workspace-offline".to_string()),
+            prompt_template: None,
         },
         AcpSlashCommand {
             name: "plan".to_string(),
             description: "Toggle read-only Plan mode".to_string(),
             input_hint: None,
+            prompt_template: None,
         },
         AcpSlashCommand {
             name: "clear".to_string(),
             description: "Start a fresh session".to_string(),
             input_hint: None,
+            prompt_template: None,
         },
         AcpSlashCommand {
             name: "batch".to_string(),
             description: "Fan out parallel subtasks across isolated git worktrees".to_string(),
             input_hint: Some("<goal>".to_string()),
+            prompt_template: None,
         },
         AcpSlashCommand {
             name: "worktree".to_string(),
-            description: "List, diff, merge, or prune isolated git worktrees".to_string(),
-            input_hint: Some("list|diff|merge|prune".to_string()),
+            description: "List, diff, merge, remove, or prune isolated git worktrees".to_string(),
+            input_hint: Some("list|diff|merge|remove|prune".to_string()),
+            prompt_template: None,
         },
     ]
 }
@@ -2000,6 +2412,7 @@ fn collect_available_commands(
                 name,
                 description,
                 input_hint,
+                prompt_template: cmd.prompt_template,
             });
         }
     };
@@ -2012,6 +2425,7 @@ fn collect_available_commands(
             name: skill.name.clone(),
             description: skill.description.clone(),
             input_hint: None,
+            prompt_template: None,
         });
     }
     for extra in extra_commands {
@@ -2088,17 +2502,39 @@ fn handle_effort_slash(session: &mut AgentSession, args: &str) -> String {
     }
 }
 
-fn handle_sandbox_slash(session: &mut AgentSession, args: &str) -> String {
+const fn sandbox_transition_allowed(floor: SandboxMode, target: SandboxMode) -> bool {
+    match floor {
+        SandboxMode::Off => true,
+        SandboxMode::WorkspaceWrite => matches!(
+            target,
+            SandboxMode::WorkspaceWrite | SandboxMode::WorkspaceOffline | SandboxMode::ReadOnly
+        ),
+        SandboxMode::WorkspaceOffline => {
+            matches!(
+                target,
+                SandboxMode::WorkspaceOffline | SandboxMode::ReadOnly
+            )
+        }
+        SandboxMode::ReadOnly => matches!(target, SandboxMode::ReadOnly),
+    }
+}
+
+fn handle_sandbox_slash(session: &mut AgentSession, floor: SandboxMode, args: &str) -> String {
     let arg = args.split_whitespace().next().unwrap_or("");
     if arg.is_empty() {
         let cur = session.sandbox_mode();
         let backend = detect_sandbox_backend(cur);
         return format!(
-            "Current OS sandbox mode: {cur} (backend: {backend}). Usage: /sandbox off|read-only|workspace-write|workspace-offline"
+            "Current OS sandbox mode: {cur} (backend: {backend}; floor: {floor}). Usage: /sandbox off|read-only|workspace-write|workspace-offline"
         );
     }
     match arg.parse::<SandboxMode>() {
         Ok(mode) => {
+            if !sandbox_transition_allowed(floor, mode) {
+                return format!(
+                    "Refused: cannot relax OS sandbox mode to {mode} below server floor '{floor}'."
+                );
+            }
             session.set_sandbox_mode(mode);
             let backend = detect_sandbox_backend(mode);
             format!("OS sandbox mode set to {mode} (backend: {backend}).")
@@ -2109,12 +2545,181 @@ fn handle_sandbox_slash(session: &mut AgentSession, args: &str) -> String {
     }
 }
 
-async fn handle_worktree_slash(workspace: &Path, args: &str) -> String {
-    let parts: Vec<String> = args.split_whitespace().map(ToString::to_string).collect();
-    let ws = workspace.to_path_buf();
-    tokio::task::spawn_blocking(move || run_worktree_slash_blocking(&ws, &parts))
-        .await
-        .unwrap_or_else(|e| format!("Worktree command failed: {e}"))
+fn validate_git_ref(raw: &str) -> Result<&str, String> {
+    if raw.is_empty() {
+        return Err("ref must not be empty".to_string());
+    }
+    if raw.starts_with('-') {
+        return Err(format!("ref '{raw}' must not start with '-'"));
+    }
+    if raw.contains("..") {
+        return Err(format!("ref '{raw}' must not contain '..'"));
+    }
+    if raw.contains("@{") {
+        return Err(format!("ref '{raw}' must not contain '@{{'"));
+    }
+    if raw.starts_with('/')
+        || raw.ends_with('/')
+        || Path::new(raw)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+    {
+        return Err(format!("ref '{raw}' is not a valid git ref"));
+    }
+    if !raw
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '~' | '^' | '@' | '-'))
+    {
+        return Err(format!(
+            "ref '{raw}' contains disallowed characters (allowed: [A-Za-z0-9._/~^@-])"
+        ));
+    }
+    Ok(raw)
+}
+
+enum ReviewDiffOutcome {
+    Collected {
+        diff_cmd: String,
+        status_output: String,
+        diff_output: String,
+    },
+    Cancelled,
+    Error(String),
+}
+
+async fn run_git_bounded(
+    workspace: &Path,
+    args: &[&str],
+    max_bytes: usize,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, String> {
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.current_dir(workspace)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn git {}: {e}", args.join(" ")))?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+
+    let read_fut = async move {
+        let mut out_buf = Vec::new();
+        let mut truncated = false;
+        if let Some(ref mut out) = stdout {
+            let cap = u64::try_from(max_bytes)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1);
+            out.take(cap)
+                .read_to_end(&mut out_buf)
+                .await
+                .map_err(|e| format!("read git stdout: {e}"))?;
+            if out_buf.len() > max_bytes {
+                out_buf.truncate(max_bytes);
+                truncated = true;
+            }
+            // Drain any remaining stdout so the child does not block on a full pipe.
+            let mut sink = tokio::io::sink();
+            let _ = tokio::io::copy(out, &mut sink).await;
+        }
+        let mut err_buf = Vec::new();
+        if let Some(ref mut err) = stderr {
+            let _ = err.take(4096).read_to_end(&mut err_buf).await;
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("wait git {}: {e}", args.join(" ")))?;
+        if !status.success() {
+            let err_text = String::from_utf8_lossy(&err_buf).trim().to_string();
+            let out_text = String::from_utf8_lossy(&out_buf).trim().to_string();
+            let detail = if err_text.is_empty() {
+                out_text
+            } else {
+                err_text
+            };
+            return Err(format!("git {} failed: {detail}", args.join(" ")));
+        }
+        let mut text = String::from_utf8_lossy(&out_buf).into_owned();
+        if truncated {
+            text.push_str("\n... (output truncated at 64 KiB)");
+        }
+        Ok(text)
+    };
+
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Ok(None),
+        res = read_fut => res.map(Some),
+    }
+}
+
+async fn collect_review_diff(
+    workspace: &Path,
+    base_ref: Option<&str>,
+    cancel: &CancellationToken,
+) -> ReviewDiffOutcome {
+    let status_output = match run_git_bounded(
+        workspace,
+        &["status", "--short"],
+        MAX_REVIEW_DIFF_BYTES,
+        cancel,
+    )
+    .await
+    {
+        Ok(Some(out)) => out,
+        Ok(None) => return ReviewDiffOutcome::Cancelled,
+        Err(err) => return ReviewDiffOutcome::Error(err),
+    };
+
+    let diff_budget = MAX_REVIEW_DIFF_BYTES.saturating_sub(status_output.len());
+    let (diff_cmd, diff_res) = if let Some(base) = base_ref {
+        let range = format!("{base}...HEAD");
+        let cmd_label = format!("git diff {range}");
+        let res = run_git_bounded(workspace, &["diff", &range], diff_budget, cancel).await;
+        (cmd_label, res)
+    } else {
+        let res = run_git_bounded(workspace, &["diff"], diff_budget, cancel).await;
+        ("git status --short && git diff".to_string(), res)
+    };
+
+    match diff_res {
+        Ok(Some(diff_output)) => ReviewDiffOutcome::Collected {
+            diff_cmd,
+            status_output,
+            diff_output,
+        },
+        Ok(None) => ReviewDiffOutcome::Cancelled,
+        Err(err) => ReviewDiffOutcome::Error(err),
+    }
+}
+
+fn strip_yaml_frontmatter(input: &str) -> &str {
+    let trimmed = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let Some(rest) = trimmed
+        .strip_prefix("---\n")
+        .or_else(|| trimmed.strip_prefix("---\r\n"))
+    else {
+        return trimmed;
+    };
+    for marker in ["\n---\n", "\r\n---\r\n", "\n---\r\n", "\r\n---\n"] {
+        if let Some(idx) = rest.find(marker) {
+            return &rest[idx + marker.len()..];
+        }
+    }
+    if let Some(idx) = rest.find("\n---")
+        && rest[idx + 4..].trim().is_empty()
+    {
+        return "";
+    }
+    trimmed
 }
 
 fn run_worktree_slash_blocking(workspace: &Path, parts: &[String]) -> String {
@@ -2212,14 +2817,36 @@ fn run_worktree_slash_blocking(workspace: &Path, parts: &[String]) -> String {
     }
 }
 
-fn build_diff_content_blocks(file_diff: &FileDiff) -> Vec<Value> {
+fn is_synthetic_multi_file_label(path: &str) -> bool {
+    let trimmed = path.trim();
+    trimmed
+        .strip_suffix(" files")
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn resolve_acp_diff_path(workspace: &Path, raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || is_synthetic_multi_file_label(trimmed) {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        workspace.join(p)
+    };
+    Some(abs.to_string_lossy().into_owned())
+}
+
+fn build_diff_content_blocks(workspace: &Path, file_diff: &FileDiff) -> Vec<Value> {
     let mut blocks = Vec::with_capacity(2);
     if !file_diff.truncated
+        && let Some(abs_path) = resolve_acp_diff_path(workspace, &file_diff.path)
         && let Some((old_text, new_text)) = reconstruct_diff_texts(&file_diff.unified_diff)
     {
         blocks.push(json!({
             "type": "diff",
-            "path": file_diff.path,
+            "path": abs_path,
             "oldText": old_text,
             "newText": new_text,
         }));
@@ -2231,31 +2858,87 @@ fn build_diff_content_blocks(file_diff: &FileDiff) -> Vec<Value> {
     blocks
 }
 
+#[derive(Clone, Copy)]
+enum DiffLineKind {
+    Context,
+    Old,
+    New,
+}
+
+fn parse_hunk_starts(header: &str) -> Option<(usize, usize)> {
+    let rest = header.strip_prefix("@@ ")?;
+    let end = rest.find(" @@")?;
+    let mut parts = rest[..end].split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    let old_start = old_part.split(',').next()?.parse::<usize>().ok()?;
+    let new_start = new_part.split(',').next()?.parse::<usize>().ok()?;
+    Some((old_start, new_start))
+}
+
 fn reconstruct_diff_texts(unified_diff: &str) -> Option<(Option<String>, String)> {
+    let mut file_headers = 0usize;
     let mut hunk_count = 0usize;
     let mut in_hunk = false;
     let mut old_lines: Vec<&str> = Vec::new();
     let mut new_lines: Vec<&str> = Vec::new();
+    let mut old_no_newline = false;
+    let mut new_no_newline = false;
+    let mut last_kind: Option<DiffLineKind> = None;
 
     for line in unified_diff.lines() {
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            continue;
+        }
+        if line.starts_with("--- ") {
+            in_hunk = false;
+            file_headers += 1;
+            if file_headers > 1 {
+                return None;
+            }
+            continue;
+        }
+        if line.starts_with("+++ ") {
+            in_hunk = false;
+            continue;
+        }
         if line.starts_with("@@ ") {
             hunk_count += 1;
             if hunk_count > 1 {
                 return None;
             }
+            let (old_start, new_start) = parse_hunk_starts(line)?;
+            if old_start > 1 || new_start > 1 {
+                return None;
+            }
             in_hunk = true;
+            last_kind = None;
             continue;
         }
         if !in_hunk {
             continue;
         }
-        if let Some(rest) = line.strip_prefix(' ') {
+        if line.starts_with("\\ No newline at end of file") {
+            match last_kind {
+                Some(DiffLineKind::Old) => old_no_newline = true,
+                Some(DiffLineKind::New) => new_no_newline = true,
+                Some(DiffLineKind::Context) => {
+                    old_no_newline = true;
+                    new_no_newline = true;
+                }
+                None => {}
+            }
+        } else if let Some(rest) = line.strip_prefix(' ') {
             old_lines.push(rest);
             new_lines.push(rest);
+            last_kind = Some(DiffLineKind::Context);
         } else if let Some(rest) = line.strip_prefix('-') {
             old_lines.push(rest);
+            last_kind = Some(DiffLineKind::Old);
         } else if let Some(rest) = line.strip_prefix('+') {
             new_lines.push(rest);
+            last_kind = Some(DiffLineKind::New);
         }
     }
 
@@ -2265,9 +2948,17 @@ fn reconstruct_diff_texts(unified_diff: &str) -> Option<(Option<String>, String)
     let old_text = if old_lines.is_empty() {
         None
     } else {
-        Some(old_lines.join("\n"))
+        let mut s = old_lines.join("\n");
+        if !old_no_newline {
+            s.push('\n');
+        }
+        Some(s)
     };
-    Some((old_text, new_lines.join("\n")))
+    let mut new_text = new_lines.join("\n");
+    if !new_lines.is_empty() && !new_no_newline {
+        new_text.push('\n');
+    }
+    Some((old_text, new_text))
 }
 
 fn extract_todo_plan_entries_from_store(
@@ -2301,7 +2992,9 @@ fn parse_plan_entries_from_value(val: &Value) -> Option<Vec<Value>> {
         .or_else(|| val.get("items").and_then(Value::as_array))?;
     let mut entries = Vec::with_capacity(arr.len());
     for item in arr {
-        let content = item.get("content").and_then(Value::as_str)?.trim();
+        let Some(content) = item.get("content").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
         if content.is_empty() {
             continue;
         }
@@ -2314,11 +3007,15 @@ fn parse_plan_entries_from_value(val: &Value) -> Option<Vec<Value>> {
             "in_progress" | "in-progress" | "running" => "in_progress",
             _ => "pending",
         };
-        let priority = item
+        let raw_priority = item
             .get("priority")
             .and_then(Value::as_str)
-            .filter(|p| matches!(*p, "low" | "medium" | "high"))
-            .unwrap_or("medium");
+            .map(|p| p.trim().to_ascii_lowercase());
+        let priority = match raw_priority.as_deref() {
+            Some("low") => "low",
+            Some("high") => "high",
+            _ => "medium",
+        };
         entries.push(json!({
             "content": content,
             "priority": priority,
@@ -2445,6 +3142,7 @@ fn map_option_id_to_decision(option_id: &str) -> ApprovalDecision {
 
 fn replay_session_history(transport: &AcpTransport, session_id: Uuid, messages: &[Message]) {
     let sid = session_id.to_string();
+    let mut failed_tool_ids: HashSet<&str> = HashSet::new();
     for msg in messages {
         match msg.role {
             Role::User => {
@@ -2465,6 +3163,9 @@ fn replay_session_history(transport: &AcpTransport, session_id: Uuid, messages: 
                         is_error,
                     } = block
                     {
+                        if *is_error {
+                            failed_tool_ids.insert(tool_use_id.as_str());
+                        }
                         send_session_update(
                             transport,
                             &sid,
@@ -2481,6 +3182,31 @@ fn replay_session_history(transport: &AcpTransport, session_id: Uuid, messages: 
             Role::System => {}
         }
     }
+
+    if let Some(plan_entries) = extract_latest_todo_plan_from_messages(messages, &failed_tool_ids) {
+        emit_plan_update(transport, &sid, &plan_entries);
+    }
+}
+
+fn extract_latest_todo_plan_from_messages(
+    messages: &[Message],
+    failed_tool_ids: &HashSet<&str>,
+) -> Option<Vec<Value>> {
+    for msg in messages.iter().rev() {
+        if msg.role != Role::Assistant {
+            continue;
+        }
+        for block in msg.content.iter().rev() {
+            if let ContentBlock::ToolUse { id, name, input } = block
+                && name == "todo"
+                && !failed_tool_ids.contains(id.as_str())
+                && input.get("action").and_then(Value::as_str) == Some("write")
+            {
+                return input.get("items").and_then(parse_plan_entries_from_value);
+            }
+        }
+    }
+    None
 }
 
 fn replay_user_block(transport: &AcpTransport, sid: &str, block: &ContentBlock) {
@@ -3114,18 +3840,20 @@ mod tests {
                             saw_tool_update = true;
                             assert_eq!(upd["toolCallId"], "tc_write_1");
                             assert_eq!(upd["status"], "completed");
+                            let expected_path =
+                                dir.path().join("hello.txt").to_string_lossy().into_owned();
                             let content_arr = upd["content"].as_array().expect("content array");
                             assert!(
                                 content_arr.iter().any(|b| b["type"] == "diff"
-                                    && b["path"] == "hello.txt"
-                                    && b["newText"] == "hello from acp"),
+                                    && b["path"] == expected_path
+                                    && b["newText"] == "hello from acp\n"),
                                 "expected structured diff block in {content_arr:?}"
                             );
                             assert!(
                                 content_arr.iter().any(|b| b["type"] == "content"),
                                 "expected unified diff text content block"
                             );
-                            assert_eq!(upd["locations"][0]["path"], "hello.txt");
+                            assert_eq!(upd["locations"][0]["path"], expected_path);
                             assert_eq!(upd["rawOutput"]["addedLines"], 1);
                             assert_eq!(upd["rawOutput"]["removedLines"], 0);
                             assert!(upd["rawOutput"]["durationMs"].is_u64());
@@ -3410,12 +4138,14 @@ mod tests {
                 name: "/deploy".to_string(),
                 description: "Deploy project artifact".to_string(),
                 input_hint: Some("<env>".to_string()),
+                prompt_template: None,
             },
             // Duplicate of built-in `review` (different case) must be deduplicated.
             AcpSlashCommand {
                 name: "Review".to_string(),
                 description: "Duplicate review".to_string(),
                 input_hint: None,
+                prompt_template: None,
             },
         ];
 
@@ -3494,6 +4224,15 @@ mod tests {
             .find(|c| c["name"] == "effort")
             .expect("effort cmd");
         assert_eq!(effort_cmd["input"]["hint"], "off|low|medium|high|max");
+
+        let worktree_cmd = cmds
+            .iter()
+            .find(|c| c["name"] == "worktree")
+            .expect("worktree cmd");
+        assert_eq!(
+            worktree_cmd["input"]["hint"],
+            "list|diff|merge|remove|prune"
+        );
 
         // session/load also emits available_commands_update immediately after succeeding.
         send_frame(
@@ -3580,6 +4319,8 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     async fn acp_in_session_slash_commands_and_skill_expansion() {
         let dir = tempdir().expect("workspace");
+        init_test_git_repo(dir.path());
+        std::fs::write(dir.path().join("seed.txt"), "seed\nchanged line\n").expect("modify seed");
         let skill_dir = dir
             .path()
             .join(".perturn")
@@ -3663,19 +4404,58 @@ mod tests {
         assert!(reply.contains("already compact"), "reply={reply}");
         assert_eq!(mock_llm.observed_calls.load(Ordering::SeqCst), 0);
 
-        // 5. /clear starts a fresh session locally without invoking LLM
-        let (stop, _, reply) =
+        // 5. /clear starts a fresh session locally, emits empty plan, and keeps client sid stable
+        let (stop, clear_updates, reply) =
             run_prompt_collect(&mut client_w, &mut client_lines, 7, &sid, "/clear").await;
         assert_eq!(stop, "end_turn");
         assert!(reply.contains("Started fresh session #"), "reply={reply}");
+        assert!(
+            clear_updates.iter().any(|u| {
+                u["sessionUpdate"] == "plan" && u["entries"].as_array().is_some_and(Vec::is_empty)
+            }),
+            "expected empty plan update on /clear: {clear_updates:?}"
+        );
         assert_eq!(mock_llm.observed_calls.load(Ordering::SeqCst), 0);
 
-        // 6. /<skill> [args] expands SKILL.md body and runs an LLM turn with effort=high!
+        // Subsequent session/set_mode using the ORIGINAL &sid must succeed seamlessly!
+        send_frame(
+            &mut client_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 70,
+                "method": "session/set_mode",
+                "params": { "sessionId": sid, "modeId": "ask" }
+            }),
+        )
+        .await;
+        let mode_note = read_frame(&mut client_lines).await;
+        assert_eq!(mode_note["params"]["sessionId"], sid);
+        assert_eq!(mode_note["params"]["update"]["currentModeId"], "ask");
+        let mode_ok = read_frame(&mut client_lines).await;
+        assert_eq!(mode_ok["id"], 70);
+        assert_eq!(mode_ok["result"], json!({}));
+
+        send_frame(
+            &mut client_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 71,
+                "method": "session/set_mode",
+                "params": { "sessionId": sid, "modeId": "agent" }
+            }),
+        )
+        .await;
+        let _ = read_frame(&mut client_lines).await;
+        let mode_agent_ok = read_frame(&mut client_lines).await;
+        assert_eq!(mode_agent_ok["id"], 71);
+        assert_eq!(mode_agent_ok["result"], json!({}));
+
+        // 6. /<skill> [args] using ORIGINAL &sid stays on fresh session, strips frontmatter, and runs LLM!
         let (stop, _, reply) = run_prompt_collect(
             &mut client_w,
             &mut client_lines,
             8,
-            "",
+            &sid,
             "/rust-check review acp.rs",
         )
         .await;
@@ -3687,6 +4467,11 @@ mod tests {
             Some(ReasoningEffort::High)
         );
         let observed = mock_llm.observed_messages.lock().expect("messages").clone();
+        assert_eq!(
+            observed.len(),
+            1,
+            "fresh cleared session should only have the new prompt"
+        );
         let prompt_text = observed
             .iter()
             .find(|m| m.role == Role::User)
@@ -3701,13 +4486,17 @@ mod tests {
             "expected skill body in prompt: {prompt_text}"
         );
         assert!(
+            !prompt_text.contains("description: Verify Rust invariants"),
+            "YAML frontmatter must be stripped from skill body: {prompt_text}"
+        );
+        assert!(
             prompt_text.contains("User request: review acp.rs"),
             "expected user args in prompt: {prompt_text}"
         );
 
-        // 7. /review main expands to git diff review prompt
+        // 7. /review HEAD injects captured git status and diff directly into the review prompt
         let (stop, _, _) =
-            run_prompt_collect(&mut client_w, &mut client_lines, 9, "", "/review main").await;
+            run_prompt_collect(&mut client_w, &mut client_lines, 9, &sid, "/review HEAD").await;
         assert_eq!(stop, "end_turn");
         let observed = mock_llm.observed_messages.lock().expect("messages").clone();
         let last_user_text = observed
@@ -3720,14 +4509,18 @@ mod tests {
                 _ => None,
             })
             .expect("review prompt");
-        assert!(last_user_text.contains("git diff main...HEAD"));
+        assert!(last_user_text.contains("git diff HEAD...HEAD"));
+        assert!(
+            last_user_text.contains("seed.txt"),
+            "expected git status in review prompt: {last_user_text}"
+        );
 
         // 8. /batch <goal> expands to batch worktree prompt
         let (stop, _, _) = run_prompt_collect(
             &mut client_w,
             &mut client_lines,
             10,
-            "",
+            &sid,
             "/batch migrate logging across crates",
         )
         .await;
@@ -3857,15 +4650,29 @@ mod tests {
             status: SubagentStatus::Done,
             detail: "1 file changed".to_string(),
         });
+        // Late Running update after terminal Done must be ignored.
+        let _ = ev_tx.send(AgentEvent::SubagentProgress {
+            subagent_id: "batch:111".to_string(),
+            label: "wt:demo".to_string(),
+            status: SubagentStatus::Running,
+            detail: "stale late progress".to_string(),
+        });
         let _ = ev_tx.send(AgentEvent::SubagentProgress {
             subagent_id: "subagent:222".to_string(),
             label: "research".to_string(),
             status: SubagentStatus::Error,
             detail: "worker timed out".to_string(),
         });
+        // Empty subagent_id must fall back to a generated non-empty ID.
+        let _ = ev_tx.send(AgentEvent::SubagentProgress {
+            subagent_id: String::new(),
+            label: "anon".to_string(),
+            status: SubagentStatus::Done,
+            detail: "finished".to_string(),
+        });
         drop(ev_tx);
 
-        let aborted = forward_turn_events(ev_rx, &transport, "sess-1", None).await;
+        let aborted = forward_turn_events(ev_rx, &transport, "sess-1", Path::new("."), None).await;
         assert!(!aborted);
         transport.close();
 
@@ -3912,6 +4719,17 @@ mod tests {
             updates[5]["content"][0]["content"]["text"],
             "worker timed out"
         );
+
+        // anon subagent -> generated ID starting with "subagent:" and non-empty suffix
+        assert_eq!(updates[6]["sessionUpdate"], "tool_call");
+        let generated_id = updates[6]["toolCallId"]
+            .as_str()
+            .expect("generated toolCallId");
+        assert!(generated_id.starts_with("subagent:"));
+        assert!(generated_id.len() > "subagent:".len());
+        assert_eq!(updates[7]["sessionUpdate"], "tool_call_update");
+        assert_eq!(updates[7]["toolCallId"], generated_id);
+        assert_eq!(updates[7]["status"], "completed");
     }
 
     #[tokio::test]
@@ -3954,6 +4772,775 @@ mod tests {
         assert_eq!(entries[1]["status"], "in_progress");
         assert_eq!(entries[2]["content"], "Run clippy");
         assert_eq!(entries[2]["status"], "pending");
+
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": {}}),
+        )
+        .await;
+        let _ = read_frame(&mut client_lines).await;
+        server_task.await.expect("join").expect("acp ok");
+    }
+
+    fn init_test_git_repo(path: &Path) {
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "test@perturn.ai"][..],
+            &["config", "user.name", "Perturn Test"][..],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+                .expect("git init/config");
+            assert!(status.status.success(), "git {args:?} failed");
+        }
+        std::fs::write(path.join("seed.txt"), "seed\n").expect("write seed");
+        for args in [&["add", "seed.txt"][..], &["commit", "-m", "initial"][..]] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+                .expect("git commit");
+            assert!(status.status.success(), "git {args:?} failed");
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn acp_sandbox_slash_enforces_startup_floor() {
+        assert!(sandbox_transition_allowed(
+            SandboxMode::Off,
+            SandboxMode::Off
+        ));
+        assert!(sandbox_transition_allowed(
+            SandboxMode::Off,
+            SandboxMode::ReadOnly
+        ));
+        assert!(!sandbox_transition_allowed(
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::Off
+        ));
+        assert!(sandbox_transition_allowed(
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::WorkspaceOffline
+        ));
+        assert!(!sandbox_transition_allowed(
+            SandboxMode::WorkspaceOffline,
+            SandboxMode::Off
+        ));
+        assert!(!sandbox_transition_allowed(
+            SandboxMode::WorkspaceOffline,
+            SandboxMode::WorkspaceWrite
+        ));
+        assert!(sandbox_transition_allowed(
+            SandboxMode::WorkspaceOffline,
+            SandboxMode::ReadOnly
+        ));
+        assert!(!sandbox_transition_allowed(
+            SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceOffline
+        ));
+        assert!(sandbox_transition_allowed(
+            SandboxMode::ReadOnly,
+            SandboxMode::ReadOnly
+        ));
+
+        let dir = tempdir().expect("workspace");
+        let store = Arc::new(SqliteSessionStore::open_in_memory().expect("db"));
+        let llm: Arc<dyn LlmProvider> = Arc::new(MockAcpLlm::simple("ok"));
+        let mut session = open_test_session(dir.path(), llm, ApprovalPolicy::FullAuto, store);
+        session.set_sandbox_mode(SandboxMode::WorkspaceOffline);
+
+        let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+        let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(run_acp_streams(session, server_r, server_w));
+        let mut client_lines = BufReader::new(client_r).lines();
+
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}}),
+        )
+        .await;
+        let sid = read_frame(&mut client_lines).await["result"]["sessionId"]
+            .as_str()
+            .expect("sid")
+            .to_string();
+        let _ = read_frame(&mut client_lines).await;
+
+        // Refuses relaxing to off
+        let (stop, _, reply) =
+            run_prompt_collect(&mut client_w, &mut client_lines, 2, &sid, "/sandbox off").await;
+        assert_eq!(stop, "end_turn");
+        assert!(reply.contains("Refused"), "reply={reply}");
+
+        // Refuses relaxing to workspace-write
+        let (stop, _, reply) = run_prompt_collect(
+            &mut client_w,
+            &mut client_lines,
+            3,
+            &sid,
+            "/sandbox workspace-write",
+        )
+        .await;
+        assert_eq!(stop, "end_turn");
+        assert!(reply.contains("Refused"), "reply={reply}");
+
+        // Allows tightening to read-only, then returning up to floor (workspace-offline)
+        let (stop, _, reply) = run_prompt_collect(
+            &mut client_w,
+            &mut client_lines,
+            4,
+            &sid,
+            "/sandbox read-only",
+        )
+        .await;
+        assert_eq!(stop, "end_turn");
+        assert!(
+            reply.contains("OS sandbox mode set to read-only"),
+            "reply={reply}"
+        );
+
+        let (stop, _, reply) = run_prompt_collect(
+            &mut client_w,
+            &mut client_lines,
+            5,
+            &sid,
+            "/sandbox workspace-offline",
+        )
+        .await;
+        assert_eq!(stop, "end_turn");
+        assert!(
+            reply.contains("OS sandbox mode set to workspace-offline"),
+            "reply={reply}"
+        );
+
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 6, "method": "shutdown", "params": {}}),
+        )
+        .await;
+        let _ = read_frame(&mut client_lines).await;
+        server_task.await.expect("join").expect("acp ok");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn acp_worktree_slash_enforces_mode_sandbox_primary_and_approval() {
+        let dir = tempdir().expect("repo");
+        init_test_git_repo(dir.path());
+        let wt =
+            crate::worktree::create_isolated_worktree(dir.path(), "guard-test").expect("create wt");
+        std::fs::write(wt.path.join("seed.txt"), "seed\nfrom wt\n").expect("edit wt");
+
+        let store = Arc::new(SqliteSessionStore::open_in_memory().expect("db"));
+        let llm: Arc<dyn LlmProvider> = Arc::new(MockAcpLlm::simple("ok"));
+        let session = open_test_session(dir.path(), llm, ApprovalPolicy::AutoRead, store);
+
+        let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+        let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(
+            AcpServer::new(session)
+                .with_mode(TurnMode::Plan)
+                .run_streams(server_r, server_w),
+        );
+        let mut client_lines = BufReader::new(client_r).lines();
+
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}}),
+        )
+        .await;
+        let sid = read_frame(&mut client_lines).await["result"]["sessionId"]
+            .as_str()
+            .expect("sid")
+            .to_string();
+        let _ = read_frame(&mut client_lines).await;
+
+        // 1. Blocked in Plan mode
+        let (stop, _, reply) = run_prompt_collect(
+            &mut client_w,
+            &mut client_lines,
+            2,
+            &sid,
+            &format!("/worktree remove {}", wt.branch),
+        )
+        .await;
+        assert_eq!(stop, "end_turn");
+        assert!(reply.contains("requires Agent mode"), "reply={reply}");
+        assert!(wt.path.exists());
+
+        // 2. Blocked in Ask mode
+        send_frame(
+            &mut client_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/set_mode",
+                "params": { "sessionId": sid, "modeId": "ask" }
+            }),
+        )
+        .await;
+        let _ = read_frame(&mut client_lines).await;
+        let _ = read_frame(&mut client_lines).await;
+
+        let (stop, _, reply) = run_prompt_collect(
+            &mut client_w,
+            &mut client_lines,
+            4,
+            &sid,
+            &format!("/worktree merge {}", wt.branch),
+        )
+        .await;
+        assert_eq!(stop, "end_turn");
+        assert!(reply.contains("requires Agent mode"), "reply={reply}");
+
+        // 3. Switch to Agent mode + ReadOnly sandbox -> blocked
+        send_frame(
+            &mut client_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "session/set_mode",
+                "params": { "sessionId": sid, "modeId": "agent" }
+            }),
+        )
+        .await;
+        let _ = read_frame(&mut client_lines).await;
+        let _ = read_frame(&mut client_lines).await;
+
+        let (_, _, _) = run_prompt_collect(
+            &mut client_w,
+            &mut client_lines,
+            6,
+            &sid,
+            "/sandbox read-only",
+        )
+        .await;
+
+        let (stop, _, reply) = run_prompt_collect(
+            &mut client_w,
+            &mut client_lines,
+            7,
+            &sid,
+            &format!("/worktree remove {}", wt.branch),
+        )
+        .await;
+        assert_eq!(stop, "end_turn");
+        assert!(reply.contains("read-only sandbox"), "reply={reply}");
+        assert!(wt.path.exists());
+
+        // 4. Switch sandbox back to off -> AutoRead policy must request permission; rejecting preserves wt
+        let (_, _, _) =
+            run_prompt_collect(&mut client_w, &mut client_lines, 8, &sid, "/sandbox off").await;
+
+        send_frame(
+            &mut client_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": sid,
+                    "prompt": [{ "type": "text", "text": format!("/worktree remove {}", wt.branch) }]
+                }
+            }),
+        )
+        .await;
+        let mut saw_perm = false;
+        let mut deny_reply = String::new();
+        loop {
+            let msg = read_frame(&mut client_lines).await;
+            if msg.get("method").and_then(Value::as_str) == Some("session/request_permission") {
+                saw_perm = true;
+                send_frame(
+                    &mut client_w,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": { "outcome": { "outcome": "selected", "optionId": "reject_once" } }
+                    }),
+                )
+                .await;
+            } else if msg.get("method").and_then(Value::as_str) == Some("session/update") {
+                if let Some(t) = msg["params"]["update"]["content"]["text"].as_str() {
+                    deny_reply.push_str(t);
+                }
+            } else if msg.get("id") == Some(&json!(9)) {
+                break;
+            }
+        }
+        assert!(
+            saw_perm,
+            "expected session/request_permission for /worktree remove"
+        );
+        assert!(
+            deny_reply.contains("permission denied"),
+            "reply={deny_reply}"
+        );
+        assert!(wt.path.exists());
+
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 10, "method": "shutdown", "params": {}}),
+        )
+        .await;
+        let _ = read_frame(&mut client_lines).await;
+        server_task.await.expect("join").expect("acp ok");
+
+        // 5. Running /worktree merge from inside the isolated worktree itself must be refused!
+        let store2 = Arc::new(SqliteSessionStore::open_in_memory().expect("db"));
+        let llm2: Arc<dyn LlmProvider> = Arc::new(MockAcpLlm::simple("ok"));
+        let wt_session = open_test_session(&wt.path, llm2, ApprovalPolicy::FullAuto, store2);
+        let (mut cw2, sr2) = tokio::io::duplex(64 * 1024);
+        let (sw2, cr2) = tokio::io::duplex(64 * 1024);
+        let st2 = tokio::spawn(run_acp_streams(wt_session, sr2, sw2));
+        let mut lines2 = BufReader::new(cr2).lines();
+        send_frame(
+            &mut cw2,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}}),
+        )
+        .await;
+        let sid2 = read_frame(&mut lines2).await["result"]["sessionId"]
+            .as_str()
+            .expect("sid2")
+            .to_string();
+        let _ = read_frame(&mut lines2).await;
+
+        let (stop, _, reply) = run_prompt_collect(
+            &mut cw2,
+            &mut lines2,
+            2,
+            &sid2,
+            &format!("/worktree merge {}", wt.branch),
+        )
+        .await;
+        assert_eq!(stop, "end_turn");
+        assert!(
+            reply.contains("primary repository checkout"),
+            "reply={reply}"
+        );
+
+        send_frame(
+            &mut cw2,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": {}}),
+        )
+        .await;
+        let _ = read_frame(&mut lines2).await;
+        st2.await.expect("join").expect("acp ok");
+
+        crate::worktree::remove_worktree(&wt).expect("cleanup wt");
+    }
+
+    #[tokio::test]
+    async fn acp_plugin_slash_command_expands_prompt_template_and_arguments() {
+        let dir = tempdir().expect("workspace");
+        let store = Arc::new(SqliteSessionStore::open_in_memory().expect("db"));
+        let mock_llm = Arc::new(MockAcpLlm::simple("Plugin executed."));
+        let llm: Arc<dyn LlmProvider> = Arc::clone(&mock_llm) as Arc<dyn LlmProvider>;
+        let session = open_test_session(dir.path(), llm, ApprovalPolicy::FullAuto, store);
+
+        let custom = vec![
+            AcpSlashCommand {
+                name: "/deploy".to_string(),
+                description: "Deploy target environment".to_string(),
+                input_hint: Some("<env>".to_string()),
+                prompt_template: Some(
+                    "Run deployment checklist for target: $ARGUMENTS".to_string(),
+                ),
+            },
+            AcpSlashCommand {
+                name: "audit".to_string(),
+                description: "Audit module".to_string(),
+                input_hint: None,
+                prompt_template: Some("Perform a strict security audit.".to_string()),
+            },
+        ];
+
+        let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+        let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(
+            AcpServer::new(session)
+                .with_commands(custom)
+                .run_streams(server_r, server_w),
+        );
+        let mut client_lines = BufReader::new(client_r).lines();
+
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}}),
+        )
+        .await;
+        let sid = read_frame(&mut client_lines).await["result"]["sessionId"]
+            .as_str()
+            .expect("sid")
+            .to_string();
+        let _ = read_frame(&mut client_lines).await;
+
+        let (stop, _, reply) = run_prompt_collect(
+            &mut client_w,
+            &mut client_lines,
+            2,
+            &sid,
+            "/deploy production-us-east",
+        )
+        .await;
+        assert_eq!(stop, "end_turn");
+        assert_eq!(reply, "Plugin executed.");
+        let observed = mock_llm.observed_messages.lock().expect("lock").clone();
+        let text = observed
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .and_then(|m| m.content.first())
+            .and_then(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("prompt");
+        assert_eq!(
+            text,
+            "Run deployment checklist for target: production-us-east"
+        );
+
+        let (stop, _, _) = run_prompt_collect(
+            &mut client_w,
+            &mut client_lines,
+            3,
+            &sid,
+            "/audit crates/perturn-core",
+        )
+        .await;
+        assert_eq!(stop, "end_turn");
+        let observed = mock_llm.observed_messages.lock().expect("lock").clone();
+        let text2 = observed
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .and_then(|m| m.content.first())
+            .and_then(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("prompt2");
+        assert_eq!(
+            text2,
+            "Perform a strict security audit.\n\ncrates/perturn-core"
+        );
+
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "shutdown", "params": {}}),
+        )
+        .await;
+        let _ = read_frame(&mut client_lines).await;
+        server_task.await.expect("join").expect("acp ok");
+    }
+
+    #[tokio::test]
+    async fn acp_review_rejects_malicious_refs_and_injects_real_diff() {
+        let dir = tempdir().expect("repo");
+        init_test_git_repo(dir.path());
+        std::fs::write(dir.path().join("seed.txt"), "seed\nadded review line\n").expect("edit");
+
+        let store = Arc::new(SqliteSessionStore::open_in_memory().expect("db"));
+        let mock_llm = Arc::new(MockAcpLlm::simple("Looks good."));
+        let llm: Arc<dyn LlmProvider> = Arc::clone(&mock_llm) as Arc<dyn LlmProvider>;
+        let session = open_test_session(dir.path(), llm, ApprovalPolicy::FullAuto, store);
+
+        let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+        let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(run_acp_streams(session, server_r, server_w));
+        let mut client_lines = BufReader::new(client_r).lines();
+
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}}),
+        )
+        .await;
+        let sid = read_frame(&mut client_lines).await["result"]["sessionId"]
+            .as_str()
+            .expect("sid")
+            .to_string();
+        let _ = read_frame(&mut client_lines).await;
+
+        for (req_id, bad) in [
+            (2, "/review --output=/tmp/evil"),
+            (3, "/review main; echo pwn"),
+            (4, "/review HEAD..main"),
+        ] {
+            let (stop, _, reply) =
+                run_prompt_collect(&mut client_w, &mut client_lines, req_id, &sid, bad).await;
+            assert_eq!(stop, "end_turn");
+            assert!(
+                reply.contains("Invalid /review ref"),
+                "bad={bad}, reply={reply}"
+            );
+        }
+        assert_eq!(mock_llm.observed_calls.load(Ordering::SeqCst), 0);
+
+        let (stop, _, reply) =
+            run_prompt_collect(&mut client_w, &mut client_lines, 5, &sid, "/review").await;
+        assert_eq!(stop, "end_turn");
+        assert_eq!(reply, "Looks good.");
+        assert_eq!(mock_llm.observed_calls.load(Ordering::SeqCst), 1);
+
+        let observed = mock_llm.observed_messages.lock().expect("lock").clone();
+        let prompt = observed
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .and_then(|m| m.content.first())
+            .and_then(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("review prompt");
+        assert!(
+            prompt.contains("+added review line"),
+            "expected actual diff content in prompt: {prompt}"
+        );
+
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 6, "method": "shutdown", "params": {}}),
+        )
+        .await;
+        let _ = read_frame(&mut client_lines).await;
+        server_task.await.expect("join").expect("acp ok");
+    }
+
+    #[test]
+    fn acp_reconstruct_diff_texts_and_multi_file_guards() {
+        let single_with_nl = "--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n";
+        let (old, new) = reconstruct_diff_texts(single_with_nl).expect("single file");
+        assert_eq!(old.as_deref(), Some("keep\nold\n"));
+        assert_eq!(new, "keep\nnew\n");
+
+        let no_nl = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n";
+        let (old_nnl, new_nnl) = reconstruct_diff_texts(no_nl).expect("no newline");
+        assert_eq!(old_nnl.as_deref(), Some("old"));
+        assert_eq!(new_nnl, "new");
+
+        // Mid-file partial hunk must return None
+        let partial = "--- a/big.rs\n+++ b/big.rs\n@@ -42,3 +42,3 @@\n ctx\n-a\n+b\n";
+        assert!(reconstruct_diff_texts(partial).is_none());
+
+        // Multi-file unified diff must return None
+        let multi = "--- a/one.rs\n+++ b/one.rs\n@@ -1 +1 @@\n-a\n+b\n--- a/two.rs\n+++ b/two.rs\n@@ -1 +1 @@\n-c\n+d\n";
+        assert!(reconstruct_diff_texts(multi).is_none());
+
+        // Synthetic "2 files" label omits diff block and resolved path
+        let ws_dir = tempdir().expect("ws");
+        let ws = ws_dir.path();
+        assert!(resolve_acp_diff_path(ws, "2 files").is_none());
+        let resolved = resolve_acp_diff_path(ws, "src/lib.rs").expect("resolved");
+        assert!(resolved.ends_with("lib.rs"));
+        assert!(Path::new(&resolved).is_absolute());
+
+        let synthetic_diff = FileDiff {
+            path: "2 files".to_string(),
+            unified_diff: single_with_nl.to_string(),
+            added_lines: 1,
+            removed_lines: 1,
+            truncated: false,
+        };
+        let blocks = build_diff_content_blocks(ws, &synthetic_diff);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "content");
+    }
+
+    #[tokio::test]
+    async fn acp_session_list_validates_limit_and_cursor_and_replays_todo_plan() {
+        let dir = tempdir().expect("workspace");
+        let store = Arc::new(SqliteSessionStore::open_in_memory().expect("db"));
+        let llm: Arc<dyn LlmProvider> = Arc::new(MockAcpLlm::todo_then_reply());
+        let session = open_test_session(dir.path(), llm, ApprovalPolicy::FullAuto, store);
+
+        let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+        let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(run_acp_streams(session, server_r, server_w));
+        let mut client_lines = BufReader::new(client_r).lines();
+
+        // Reject limit=0 and cursor > 10_000
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "session/list", "params": { "limit": 0 }}),
+        )
+        .await;
+        let bad_limit = read_frame(&mut client_lines).await;
+        assert_eq!(bad_limit["error"]["code"], error_codes::INVALID_PARAMS);
+
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "session/list", "params": { "cursor": "10001" }}),
+        )
+        .await;
+        let bad_cursor = read_frame(&mut client_lines).await;
+        assert_eq!(bad_cursor["error"]["code"], error_codes::INVALID_PARAMS);
+
+        // Create session, run todo prompt, then reload and assert plan is replayed!
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "session/new", "params": {}}),
+        )
+        .await;
+        let sid = read_frame(&mut client_lines).await["result"]["sessionId"]
+            .as_str()
+            .expect("sid")
+            .to_string();
+        let _ = read_frame(&mut client_lines).await;
+
+        let (stop, _, _) =
+            run_prompt_collect(&mut client_w, &mut client_lines, 4, &sid, "Track my plan").await;
+        assert_eq!(stop, "end_turn");
+
+        // Validate session/set_model rejects wrong sessionId
+        send_frame(
+            &mut client_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "session/set_model",
+                "params": { "sessionId": Uuid::new_v4().to_string(), "modelId": "openai/gpt-5" }
+            }),
+        )
+        .await;
+        let bad_model_sid = read_frame(&mut client_lines).await;
+        assert_eq!(
+            bad_model_sid["error"]["code"],
+            error_codes::SESSION_NOT_FOUND
+        );
+
+        // Load session and verify latest todo plan is replayed before session/load response
+        send_frame(
+            &mut client_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "session/load",
+                "params": { "sessionId": sid }
+            }),
+        )
+        .await;
+        let mut saw_replayed_plan = false;
+        loop {
+            let msg = read_frame(&mut client_lines).await;
+            if msg.get("id") == Some(&json!(6)) {
+                break;
+            }
+            if msg.get("method").and_then(Value::as_str) == Some("session/update")
+                && msg["params"]["update"]["sessionUpdate"] == "plan"
+            {
+                let entries = msg["params"]["update"]["entries"]
+                    .as_array()
+                    .expect("replayed plan entries");
+                assert_eq!(entries.len(), 3);
+                saw_replayed_plan = true;
+            }
+        }
+        assert!(saw_replayed_plan, "expected plan replay on session/load");
+        let _ = read_frame(&mut client_lines).await; // available_commands_update
+
+        // Also verify parse_plan_entries_from_value skips malformed entries and lowercases priority
+        let parsed = parse_plan_entries_from_value(&json!([
+            { "bad": 123 },
+            { "content": "Fix bug", "status": "in-progress", "priority": "HIGH" }
+        ]))
+        .expect("parsed");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["content"], "Fix bug");
+        assert_eq!(parsed[0]["status"], "in_progress");
+        assert_eq!(parsed[0]["priority"], "high");
+
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 7, "method": "shutdown", "params": {}}),
+        )
+        .await;
+        let _ = read_frame(&mut client_lines).await;
+        server_task.await.expect("join").expect("acp ok");
+    }
+
+    #[tokio::test]
+    async fn acp_set_mode_rejects_turn_busy_while_prompt_in_flight() {
+        let dir = tempdir().expect("workspace");
+        let store = Arc::new(SqliteSessionStore::open_in_memory().expect("db"));
+        let llm: Arc<dyn LlmProvider> = Arc::new(MockAcpLlm::write_then_reply());
+        let session = open_test_session(dir.path(), llm, ApprovalPolicy::AutoRead, store);
+
+        let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+        let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(run_acp_streams(session, server_r, server_w));
+        let mut client_lines = BufReader::new(client_r).lines();
+
+        send_frame(
+            &mut client_w,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}}),
+        )
+        .await;
+        let sid = read_frame(&mut client_lines).await["result"]["sessionId"]
+            .as_str()
+            .expect("sid")
+            .to_string();
+        let _ = read_frame(&mut client_lines).await;
+
+        send_frame(
+            &mut client_w,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": sid,
+                    "prompt": [{ "type": "text", "text": "Write hello.txt" }]
+                }
+            }),
+        )
+        .await;
+
+        let mut sent_busy_check = false;
+        let mut saw_turn_busy = false;
+        loop {
+            let msg = read_frame(&mut client_lines).await;
+            if msg.get("method").and_then(Value::as_str) == Some("session/request_permission")
+                && !sent_busy_check
+            {
+                sent_busy_check = true;
+                send_frame(
+                    &mut client_w,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 99,
+                        "method": "session/set_mode",
+                        "params": { "sessionId": sid, "modeId": "plan" }
+                    }),
+                )
+                .await;
+                send_frame(
+                    &mut client_w,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": { "sessionId": sid }
+                    }),
+                )
+                .await;
+            } else if msg.get("id") == Some(&json!(99)) {
+                assert_eq!(msg["error"]["code"], error_codes::TURN_BUSY);
+                saw_turn_busy = true;
+            } else if msg.get("id") == Some(&json!(2)) {
+                break;
+            }
+        }
+        assert!(
+            saw_turn_busy,
+            "expected TURN_BUSY for session/set_mode during active turn"
+        );
 
         send_frame(
             &mut client_w,
