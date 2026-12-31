@@ -106,6 +106,10 @@ struct Cli {
     #[arg(long)]
     output_schema: Option<PathBuf>,
 
+    /// Path to write a JSON transcript array at the end of a headless run (compatible with `perturn eval --transcript`).
+    #[arg(long = "transcript-out")]
+    transcript_out: Option<PathBuf>,
+
     /// Resume an existing session by UUID from ~/.perturn/sessions.db.
     #[arg(long, global = true)]
     resume: Option<Uuid>,
@@ -565,6 +569,7 @@ async fn main() -> Result<()> {
             if cli.prompt.is_some() {
                 bail!("--print/-p cannot be combined with `acp`");
             }
+            warn_ignored_transcript_out(cli.transcript_out.as_deref(), "`acp`");
             validate_launch_flags(cli.max_turns, cli.max_budget_usd)?;
             let config = Config::load(&paths.config_file(), Some(&project_cfg))?;
             let turn_mode = match cli.turn_mode {
@@ -595,6 +600,7 @@ async fn main() -> Result<()> {
                 max_turns: cli.max_turns,
                 max_budget_usd: cli.max_budget_usd,
                 output_schema: cli.output_schema,
+                transcript_out: None,
                 allowed_tools: parse_tools_allowlist(cli.tools.as_deref()),
                 no_mcp: cli.no_mcp,
             })
@@ -613,6 +619,7 @@ async fn main() -> Result<()> {
             let effort_override = resolve_effort_override(cli.effort.as_deref(), &config)?;
             let sandbox_mode = resolve_sandbox_override(cli.sandbox.as_deref(), &config)?;
             if let Some(file_path) = tasks_file {
+                warn_ignored_transcript_out(cli.transcript_out.as_deref(), "`batch --tasks-file`");
                 let suite =
                     BatchTasksFile::load_from_path(&file_path).map_err(|e| anyhow::anyhow!(e))?;
                 run_batch_file(BatchFileParams {
@@ -629,6 +636,8 @@ async fn main() -> Result<()> {
                     concurrency,
                     auto_merge: merge,
                     cleanup_unchanged: !keep_unchanged,
+                    allowed_tools: parse_tools_allowlist(cli.tools.as_deref()),
+                    max_turns: cli.max_turns,
                 })
                 .await
             } else if let Some(goal) = prompt
@@ -669,6 +678,7 @@ async fn main() -> Result<()> {
                     max_turns: cli.max_turns,
                     max_budget_usd: cli.max_budget_usd,
                     output_schema: cli.output_schema,
+                    transcript_out: cli.transcript_out,
                     allowed_tools: parse_tools_allowlist(cli.tools.as_deref()),
                     no_mcp: cli.no_mcp,
                 })
@@ -685,6 +695,17 @@ async fn main() -> Result<()> {
             // Support piping stdin into `-p` (e.g. `git diff | perturn -p "review this diff"`).
             let effective_prompt = merge_piped_stdin(cli.prompt, cli.mode)?;
             validate_prompt_mode(cli.mode, had_cli_prompt, effective_prompt.as_deref())?;
+            if effective_prompt.is_none() {
+                let mode_label = match cli.mode {
+                    RunMode::Tui => "`tui`",
+                    RunMode::Repl => "`repl`",
+                    RunMode::Rpc => "`rpc`",
+                    RunMode::Acp => "`acp`",
+                    RunMode::Print => "`print`",
+                    RunMode::Json => "`json`",
+                };
+                warn_ignored_transcript_out(cli.transcript_out.as_deref(), mode_label);
+            }
             let config = Config::load(&paths.config_file(), Some(&project_cfg))?;
             let turn_mode = match cli.turn_mode {
                 CliTurnMode::Agent => TurnMode::Agent,
@@ -714,11 +735,20 @@ async fn main() -> Result<()> {
                 max_turns: cli.max_turns,
                 max_budget_usd: cli.max_budget_usd,
                 output_schema: cli.output_schema,
+                transcript_out: cli.transcript_out,
                 allowed_tools: parse_tools_allowlist(cli.tools.as_deref()),
                 no_mcp: cli.no_mcp,
             })
             .await
         }
+    }
+}
+
+fn warn_ignored_transcript_out(transcript_out: Option<&std::path::Path>, mode_label: &str) {
+    if transcript_out.is_some() {
+        eprintln!(
+            "[warning] --transcript-out is ignored in {mode_label} mode; it only applies to headless `-p` / `--mode print` / `--mode json` runs"
+        );
     }
 }
 
@@ -1707,6 +1737,8 @@ fn run_doctor(
             cfg.default_provider, cfg.default_model, cfg.approval_policy
         );
     }
+    println!("acp server:     available (perturn acp)");
+    println!("worktrees:      {}", format_doctor_worktrees(cwd));
 
     println!("\nproviders:");
     for (name, provider) in &cfg.providers {
@@ -1827,9 +1859,49 @@ fn run_doctor(
     Ok(())
 }
 
+fn format_doctor_worktrees(cwd: &std::path::Path) -> String {
+    match list_worktrees(cwd) {
+        Ok(entries) => {
+            let active = entries.iter().filter(|e| e.is_perturn).count();
+            format!("{active} active perturn/wt-*")
+        }
+        Err(_) => "none".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_transcript_out_flag_for_headless_runs() {
+        let parsed = Cli::try_parse_from([
+            "perturn",
+            "-p",
+            "summarize",
+            "--mode",
+            "json",
+            "--transcript-out",
+            "out/transcript.json",
+        ])
+        .expect("parse --transcript-out");
+
+        assert_eq!(parsed.prompt.as_deref(), Some("summarize"));
+        assert_eq!(parsed.mode, RunMode::Json);
+        assert_eq!(
+            parsed.transcript_out,
+            Some(PathBuf::from("out/transcript.json"))
+        );
+    }
+
+    #[test]
+    fn doctor_worktree_summary_handles_non_git_directories_cleanly() {
+        let dir = env::temp_dir().join(format!("perturn-doctor-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let summary = format_doctor_worktrees(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(summary, "none");
+    }
 
     #[test]
     fn acp_subcommand_accepts_global_flags() {

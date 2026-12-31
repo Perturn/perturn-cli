@@ -22,7 +22,8 @@ use crate::context::{TodoItem, ToolContext, compute_file_diff};
 use crate::images::load_image_or_svg;
 use crate::lsp::collect_post_edit_diagnostics;
 use crate::sandbox::{
-    SandboxBackend, SandboxCommand, SandboxMode, build_sandboxed_command_detailed,
+    SandboxBackend, SandboxCommand, SandboxMode, SandboxProcessGuard,
+    build_sandboxed_command_detailed,
 };
 use crate::truncate::{DEFAULT_MAX_OUTPUT_BYTES, bound_output};
 use crate::{Tool, ToolError, ToolOutput, ToolSpec};
@@ -569,6 +570,58 @@ fn format_bash_output(
     combined
 }
 
+enum BashRunOutcome {
+    Completed(std::process::ExitStatus, Vec<u8>, bool, Vec<u8>, bool),
+    WaitError(std::io::Error),
+    TimedOut,
+    Aborted,
+}
+
+async fn wait_bash_child(
+    child: &mut tokio::process::Child,
+    stdout_pipe: Option<tokio::process::ChildStdout>,
+    stderr_pipe: Option<tokio::process::ChildStderr>,
+    timeout_secs: u64,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> BashRunOutcome {
+    let run_fut = async {
+        let (stdout_res, stderr_res, status_res) = tokio::join!(
+            read_bounded_stream(stdout_pipe, MAX_BASH_STREAM_BYTES),
+            read_bounded_stream(stderr_pipe, MAX_BASH_STREAM_BYTES),
+            child.wait(),
+        );
+        let (stdout_bytes, stdout_truncated) = stdout_res?;
+        let (stderr_bytes, stderr_truncated) = stderr_res?;
+        let status = status_res?;
+        Ok::<_, std::io::Error>((
+            status,
+            stdout_bytes,
+            stdout_truncated,
+            stderr_bytes,
+            stderr_truncated,
+        ))
+    };
+
+    tokio::select! {
+        () = cancel.cancelled() => BashRunOutcome::Aborted,
+        res = tokio::time::timeout(Duration::from_secs(timeout_secs), run_fut) => {
+            match res {
+                Ok(Ok((status, stdout_bytes, stdout_truncated, stderr_bytes, stderr_truncated))) => {
+                    BashRunOutcome::Completed(
+                        status,
+                        stdout_bytes,
+                        stdout_truncated,
+                        stderr_bytes,
+                        stderr_truncated,
+                    )
+                }
+                Ok(Err(e)) => BashRunOutcome::WaitError(e),
+                Err(_) => BashRunOutcome::TimedOut,
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl Tool for BashTool {
     fn spec(&self) -> ToolSpec {
@@ -612,47 +665,53 @@ impl Tool for BashTool {
             )));
         }
 
+        let sandbox_guard = SandboxProcessGuard::prepare(ctx.sandbox_mode)
+            .map_err(|err| ToolError::Execution(format!("prepare sandbox process guard: {err}")))?;
         let mut child = built
             .command
             .spawn()
             .map_err(|e| ToolError::Execution(format!("spawn shell: {e}")))?;
+        if let Err(err) = sandbox_guard.attach(&mut child) {
+            sandbox_guard.terminate();
+            let _ = child.kill().await;
+            return Err(ToolError::Execution(format!(
+                "attach sandbox process guard: {err}"
+            )));
+        }
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
-        let run_fut = async {
-            let (stdout_res, stderr_res, status_res) = tokio::join!(
-                read_bounded_stream(stdout_pipe, MAX_BASH_STREAM_BYTES),
-                read_bounded_stream(stderr_pipe, MAX_BASH_STREAM_BYTES),
-                child.wait(),
-            );
-            let (stdout_bytes, stdout_truncated) = stdout_res?;
-            let (stderr_bytes, stderr_truncated) = stderr_res?;
-            let status = status_res?;
-            Ok::<_, std::io::Error>((
-                status,
-                stdout_bytes,
-                stdout_truncated,
-                stderr_bytes,
-                stderr_truncated,
-            ))
-        };
+        let outcome = wait_bash_child(
+            &mut child,
+            stdout_pipe,
+            stderr_pipe,
+            timeout_secs,
+            &ctx.cancel,
+        )
+        .await;
 
-        let (status, stdout_bytes, stdout_truncated, stderr_bytes, stderr_truncated) = tokio::select! {
-            () = ctx.cancel.cancelled() => {
+        let (status, stdout_bytes, stdout_truncated, stderr_bytes, stderr_truncated) = match outcome
+        {
+            BashRunOutcome::Completed(s, out, out_t, err, err_t) => (s, out, out_t, err, err_t),
+            BashRunOutcome::Aborted => {
+                sandbox_guard.terminate();
+                let _ = child.kill().await;
                 return Ok(ToolOutput::error("command aborted"));
             }
-            res = tokio::time::timeout(Duration::from_secs(timeout_secs), run_fut) => {
-                match res {
-                    Ok(Ok(out)) => out,
-                    Ok(Err(e)) => return Err(ToolError::Execution(format!("wait shell: {e}"))),
-                    Err(_) => {
-                        return Ok(ToolOutput::error(format!(
-                            "command timed out after {timeout_secs}s"
-                        )));
-                    }
-                }
+            BashRunOutcome::TimedOut => {
+                sandbox_guard.terminate();
+                let _ = child.kill().await;
+                return Ok(ToolOutput::error(format!(
+                    "command timed out after {timeout_secs}s"
+                )));
+            }
+            BashRunOutcome::WaitError(e) => {
+                sandbox_guard.terminate();
+                let _ = child.kill().await;
+                return Err(ToolError::Execution(format!("wait shell: {e}")));
             }
         };
+        drop(sandbox_guard);
 
         let combined = format_bash_output(
             built.fallback_reason.as_deref(),

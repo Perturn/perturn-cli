@@ -3,7 +3,7 @@
 
 use std::env;
 use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -13,7 +13,7 @@ use perturn_auth::{
     fetch_harness_policy, resolve_valid_credential,
 };
 use perturn_core::{
-    AcpServer, AgentSession, BatchTaskSpec, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+    AcpServer, AcpSlashCommand, AgentSession, BatchTaskSpec, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
     PermissionRulesConfig, SessionOptions, ToolApprovalOverride, create_isolated_worktree,
     diff_worktree_full, discover_models, merge_worktree_into_main, remove_worktree, run_rpc_stdio,
 };
@@ -60,6 +60,7 @@ pub struct LaunchParams {
     pub max_turns: Option<usize>,
     pub max_budget_usd: Option<f64>,
     pub output_schema: Option<PathBuf>,
+    pub transcript_out: Option<PathBuf>,
     pub allowed_tools: Option<Vec<String>>,
     pub no_mcp: bool,
 }
@@ -353,6 +354,9 @@ fn check_auto_approve_sandbox(
         SandboxBackend::FallbackUnwrapped => bail!(
             "refusing to run `--yes` with `--sandbox {mode}`: no native OS sandbox backend is available on this host (install `bwrap` on Linux or pass `--sandbox off` explicitly)"
         ),
+        SandboxBackend::WindowsJobObject => Ok(Some(format!(
+            "[warning] `--yes` with `--sandbox {mode}` on Windows uses `windows-job-object` (Win32 Job Objects enforce process-tree + UI/clipboard + Restricted PowerShell + env scrubbing; kernel filesystem and network isolation require WSL or AppContainer)."
+        ))),
         SandboxBackend::WindowsRestrictedEnv => Ok(Some(format!(
             "[warning] `--yes` with `--sandbox {mode}` on Windows uses `windows-restricted-env` (scrubbed env + Restricted PowerShell policy only; kernel filesystem/network isolation requires AppContainer or WSL)."
         ))),
@@ -376,6 +380,8 @@ pub struct BatchFileParams {
     pub concurrency: usize,
     pub auto_merge: bool,
     pub cleanup_unchanged: bool,
+    pub allowed_tools: Option<Vec<String>>,
+    pub max_turns: Option<usize>,
 }
 
 /// Runs explicit parallel worktree tasks loaded from a JSON/TOML suite file.
@@ -414,6 +420,7 @@ pub async fn run_batch_file(params: BatchFileParams) -> Result<()> {
     } else {
         params.config.approval_policy
     };
+    let max_steps = params.max_turns.unwrap_or(params.config.max_steps_per_turn);
     let mut session = AgentSession::open(
         SessionOptions {
             workspace: params.cwd.clone(),
@@ -422,7 +429,7 @@ pub async fn run_batch_file(params: BatchFileParams) -> Result<()> {
             wire: resolved.wire,
             model: resolved.model,
             approval_policy,
-            max_steps_per_turn: params.config.max_steps_per_turn,
+            max_steps_per_turn: max_steps,
             headless: true,
             system_prompt_extra: None,
             ui_handler: None,
@@ -435,6 +442,9 @@ pub async fn run_batch_file(params: BatchFileParams) -> Result<()> {
         tools,
         store,
     )?;
+    if let Some(ref allowlist) = params.allowed_tools {
+        session.restrict_tools(allowlist);
+    }
     session.set_fast_model(params.config.fast_model.clone());
     session.set_reasoning_effort(params.effort_override);
     session.set_sandbox_mode(params.sandbox_mode);
@@ -526,11 +536,13 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
         tools.register_background_tasks(Arc::clone(&bg_tasks));
     }
 
+    let chat_mode = env::var("PERTURN_CHAT").is_ok_and(|v| !v.trim().is_empty());
+
     // Load plugins (native plugin.toml + Claude Code compat) gated by WorkspaceTrustStore & SHA-256 pins.
+    // Under `--no-mcp` (outside `PERTURN_CHAT`), skip only RPC plugin processes and MCP server reloads,
+    // keeping declarative plugin hooks (such as `security-guard`) and prompt rules active.
     let mut plugin_mgr = PluginManager::load(params.paths.home_dir.clone(), effective_cwd.clone());
-    let plugin_hooks = if params.no_mcp {
-        Vec::new()
-    } else {
+    if !params.no_mcp && !chat_mode {
         let (rpc_plugin_tools, plugin_errs) = plugin_mgr.start_rpc_plugins().await;
         for tool in rpc_plugin_tools {
             tools.register(tool);
@@ -538,9 +550,13 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
         for err in &plugin_errs {
             tracing::warn!(%err, "plugin startup warning");
         }
+    }
+    let plugin_hooks = if chat_mode {
+        Vec::new()
+    } else {
         plugin_mgr.hooks()
     };
-    let plugin_prompt_extra = if params.no_mcp {
+    let plugin_prompt_extra = if chat_mode {
         None
     } else {
         let s = plugin_mgr.prompt_rules_section();
@@ -566,10 +582,10 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
 
     let is_rpc = params.mode == RunMode::Rpc;
     let is_acp = params.mode == RunMode::Acp;
-    let chat_mode = env::var("PERTURN_CHAT").is_ok_and(|v| !v.trim().is_empty());
     let automation_mode = env::var("PERTURN_AUTOMATION").is_ok_and(|v| !v.trim().is_empty());
-    let headless =
-        params.prompt.is_some() || matches!(params.mode, RunMode::Print | RunMode::Json) || automation_mode;
+    let headless = params.prompt.is_some()
+        || matches!(params.mode, RunMode::Print | RunMode::Json)
+        || automation_mode;
     let use_tui = !headless
         && !is_rpc
         && !is_acp
@@ -672,6 +688,7 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
             params.turn_mode,
             params.mode,
             params.max_budget_usd,
+            params.transcript_out.as_deref(),
         )
         .await;
         session.notify_stop("print_exit").await;
@@ -679,8 +696,28 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
     } else if is_rpc {
         run_rpc_stdio(session).await.map_err(Into::into)
     } else if is_acp {
+        let acp_commands: Vec<AcpSlashCommand> = if chat_mode {
+            Vec::new()
+        } else {
+            plugins
+                .lock()
+                .map(|guard| {
+                    guard
+                        .commands()
+                        .into_iter()
+                        .map(|cmd| AcpSlashCommand {
+                            name: cmd.name,
+                            description: cmd.description,
+                            input_hint: Some("[args]".to_string()),
+                            prompt_template: Some(cmd.prompt_template),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         AcpServer::new(session)
             .with_mode(params.turn_mode)
+            .with_commands(acp_commands)
             .run_stdio()
             .await
             .map_err(Into::into)
@@ -769,11 +806,103 @@ pub async fn run_agent(params: LaunchParams) -> Result<()> {
     run_res
 }
 
-struct OneShotSummary {
-    budget_exceeded: bool,
-    resolved_model: Option<String>,
-    cost_usd: Option<f64>,
-    turns: usize,
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OneShotSummary {
+    pub(crate) budget_exceeded: bool,
+    pub(crate) aborted: bool,
+    pub(crate) resolved_model: Option<String>,
+    pub(crate) assistant_text: String,
+    pub(crate) called_tools: Vec<String>,
+    pub(crate) cost_usd: Option<f64>,
+    pub(crate) step_cost_usd: Option<f64>,
+    pub(crate) turns: usize,
+    pub(crate) llm_steps: usize,
+    pub(crate) input_tokens: u64,
+    pub(crate) output_tokens: u64,
+    pub(crate) cache_read_tokens: u64,
+    pub(crate) cache_write_tokens: u64,
+    pub(crate) saw_tool_boundary: bool,
+}
+
+impl OneShotSummary {
+    pub(crate) fn effective_cost_usd(&self) -> Option<f64> {
+        self.cost_usd.or(self.step_cost_usd)
+    }
+
+    fn record_event(
+        &mut self,
+        ev: &AgentEvent,
+        max_budget_usd: Option<f64>,
+        budget_cancel: &CancellationToken,
+    ) {
+        match ev {
+            AgentEvent::MessageDelta { text, .. } => {
+                if !text.is_empty() {
+                    if self.saw_tool_boundary
+                        && !self.assistant_text.is_empty()
+                        && !self.assistant_text.ends_with('\n')
+                        && !text.starts_with('\n')
+                    {
+                        self.assistant_text.push('\n');
+                    }
+                    self.saw_tool_boundary = false;
+                    self.assistant_text.push_str(text);
+                }
+            }
+            AgentEvent::ToolStarted { name, .. } => {
+                self.called_tools.push(name.clone());
+                self.saw_tool_boundary = true;
+            }
+            AgentEvent::ToolFinished { .. } => {
+                self.saw_tool_boundary = true;
+            }
+            AgentEvent::ModelResolved {
+                model, cost_usd, ..
+            } => {
+                if !model.is_empty() {
+                    self.resolved_model = Some(model.clone());
+                }
+                self.llm_steps += 1;
+                if let Some(c) = cost_usd {
+                    let step_spend = self.step_cost_usd.unwrap_or(0.0) + c;
+                    self.step_cost_usd = Some(step_spend);
+                    if let Some(cap) = max_budget_usd
+                        && step_spend > cap
+                    {
+                        self.budget_exceeded = true;
+                        budget_cancel.cancel();
+                    }
+                }
+            }
+            AgentEvent::TurnSettled {
+                usage,
+                aborted: ev_aborted,
+                ..
+            } => {
+                self.turns += 1;
+                self.aborted |= *ev_aborted;
+                self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
+                self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
+                self.cache_read_tokens = self
+                    .cache_read_tokens
+                    .saturating_add(usage.cache_read_tokens);
+                self.cache_write_tokens = self
+                    .cache_write_tokens
+                    .saturating_add(usage.cache_write_tokens);
+                if let Some(c) = usage.cost_usd {
+                    let spend = self.cost_usd.unwrap_or(0.0) + c;
+                    self.cost_usd = Some(spend);
+                    if let Some(cap) = max_budget_usd
+                        && spend > cap
+                    {
+                        self.budget_exceeded = true;
+                        budget_cancel.cancel();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 const fn ndjson_event_type(ev: &AgentEvent) -> &'static str {
@@ -812,20 +941,159 @@ pub(crate) fn format_run_completed_ndjson(
     session_id: Uuid,
     provider: &str,
     model: &str,
-    resolved_model: Option<&str>,
-    cost_usd: Option<f64>,
-    turns: usize,
+    summary: &OneShotSummary,
+    error: Option<&str>,
 ) -> Option<String> {
-    serde_json::to_string(&serde_json::json!({
+    let final_aborted = summary.aborted || summary.budget_exceeded || error.is_some();
+    let mut val = serde_json::json!({
         "type": "run.completed",
         "session_id": session_id.to_string(),
         "provider": provider,
         "model": model,
-        "resolved_model": resolved_model,
-        "cost_usd": cost_usd,
-        "turns": turns,
-    }))
-    .ok()
+        "resolved_model": summary.resolved_model,
+        "assistant_text": summary.assistant_text,
+        "called_tools": summary.called_tools,
+        "cost_usd": summary.effective_cost_usd(),
+        "turns": summary.turns,
+        "llm_steps": summary.llm_steps,
+        "usage": {
+            "input_tokens": summary.input_tokens,
+            "output_tokens": summary.output_tokens,
+            "cache_read_tokens": summary.cache_read_tokens,
+            "cache_write_tokens": summary.cache_write_tokens,
+        },
+        "aborted": final_aborted,
+    });
+    if let Some(err) = error
+        && let Some(obj) = val.as_object_mut()
+    {
+        obj.insert(
+            "error".to_string(),
+            serde_json::Value::String(err.to_string()),
+        );
+    }
+    serde_json::to_string(&val).ok()
+}
+
+/// Builds the JSON array payload written by `--transcript-out <PATH>`, directly compatible with
+/// `perturn eval <suite> --transcript <PATH>`.
+pub(crate) fn build_transcript_json(
+    session_id: Uuid,
+    provider: &str,
+    model: &str,
+    summary: &OneShotSummary,
+    error: Option<&str>,
+) -> serde_json::Value {
+    let final_aborted = summary.aborted || summary.budget_exceeded || error.is_some();
+    let mut entry = serde_json::json!({
+        "session_id": session_id.to_string(),
+        "provider": provider,
+        "model": model,
+        "resolved_model": summary.resolved_model,
+        "assistant_text": summary.assistant_text,
+        "called_tools": summary.called_tools,
+        "turns": summary.turns,
+        "llm_steps": summary.llm_steps,
+        "cost_usd": summary.effective_cost_usd(),
+        "usage": {
+            "input_tokens": summary.input_tokens,
+            "output_tokens": summary.output_tokens,
+            "cache_read_tokens": summary.cache_read_tokens,
+            "cache_write_tokens": summary.cache_write_tokens,
+        },
+        "aborted": final_aborted,
+    });
+    if let Some(err) = error
+        && let Some(obj) = entry.as_object_mut()
+    {
+        obj.insert(
+            "error".to_string(),
+            serde_json::Value::String(err.to_string()),
+        );
+    }
+    serde_json::Value::Array(vec![entry])
+}
+
+fn replace_file_atomic(tmp_path: &Path, dest: &Path) -> io::Result<()> {
+    match std::fs::rename(tmp_path, dest) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(_) if dest.exists() => {
+            let backup =
+                dest.with_file_name(format!(".perturn-transcript-bak-{}.tmp", Uuid::new_v4()));
+            std::fs::rename(dest, &backup)?;
+            match std::fs::rename(tmp_path, dest) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&backup);
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = std::fs::rename(&backup, dest);
+                    Err(err)
+                }
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn write_transcript_out(
+    path: &Path,
+    session_id: Uuid,
+    provider: &str,
+    model: &str,
+    summary: &OneShotSummary,
+    error: Option<&str>,
+) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| {
+        anyhow::anyhow!(
+            "create --transcript-out directory {}: {e}",
+            parent.display()
+        )
+    })?;
+    let payload = build_transcript_json(session_id, provider, model, summary, error);
+    let rendered = format!("{}\n", serde_json::to_string_pretty(&payload)?);
+
+    let tmp_path = parent.join(format!(".perturn-transcript-{}.tmp", Uuid::new_v4()));
+    let write_res: io::Result<()> = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(rendered.as_bytes())?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(anyhow::anyhow!(
+            "write --transcript-out {}: {e}",
+            path.display()
+        ));
+    }
+
+    if let Err(e) = replace_file_atomic(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(anyhow::anyhow!(
+            "write --transcript-out {}: {e}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn write_ndjson_line(line: &str) {
@@ -840,38 +1108,17 @@ async fn run_one_shot(
     turn_mode: TurnMode,
     run_mode: RunMode,
     max_budget_usd: Option<f64>,
+    transcript_out: Option<&Path>,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let json_mode = run_mode == RunMode::Json;
     let cancel = CancellationToken::new();
     let budget_cancel = cancel.clone();
     let printer = tokio::spawn(async move {
-        let mut spend = 0.0f64;
-        let mut has_cost = false;
-        let mut budget_exceeded = false;
         let mut printed_text = false;
-        let mut resolved_model: Option<String> = None;
-        let mut turns = 0usize;
+        let mut summary = OneShotSummary::default();
         while let Some(ev) = rx.recv().await {
-            match &ev {
-                AgentEvent::ModelResolved { model, .. } if !model.is_empty() => {
-                    resolved_model = Some(model.clone());
-                }
-                AgentEvent::TurnSettled { usage, .. } => {
-                    turns += 1;
-                    if let Some(c) = usage.cost_usd {
-                        spend += c;
-                        has_cost = true;
-                        if let Some(cap) = max_budget_usd
-                            && spend > cap
-                        {
-                            budget_exceeded = true;
-                            budget_cancel.cancel();
-                        }
-                    }
-                }
-                _ => {}
-            }
+            summary.record_event(&ev, max_budget_usd, &budget_cancel);
             if json_mode {
                 if let Some(line) = format_ndjson_event(&ev) {
                     write_ndjson_line(&line);
@@ -880,12 +1127,7 @@ async fn run_one_shot(
                 render_single_text_event(ev, &mut printed_text);
             }
         }
-        OneShotSummary {
-            budget_exceeded,
-            resolved_model,
-            cost_usd: has_cost.then_some(spend),
-            turns,
-        }
+        summary
     });
 
     let ctrl_c_cancel = cancel.clone();
@@ -897,20 +1139,32 @@ async fn run_one_shot(
 
     let res = session.run_turn(prompt, turn_mode, cancel, &tx).await;
     drop(tx);
-    let summary = printer.await.unwrap_or(OneShotSummary {
-        budget_exceeded: false,
-        resolved_model: None,
-        cost_usd: None,
-        turns: 0,
-    });
+    let mut summary = printer.await.unwrap_or_default();
+    let is_error = res.is_err();
+    let err_msg = res.as_ref().err().map(ToString::to_string);
+    let final_aborted = summary.aborted || summary.budget_exceeded || is_error;
+    summary.aborted = final_aborted;
+
+    let transcript_err = if let Some(path) = transcript_out {
+        write_transcript_out(
+            path,
+            session.session_id(),
+            session.provider(),
+            session.model(),
+            &summary,
+            err_msg.as_deref(),
+        )
+        .err()
+    } else {
+        None
+    };
     if json_mode
         && let Some(line) = format_run_completed_ndjson(
             session.session_id(),
             session.provider(),
             session.model(),
-            summary.resolved_model.as_deref(),
-            summary.cost_usd,
-            summary.turns,
+            &summary,
+            err_msg.as_deref(),
         )
     {
         write_ndjson_line(&line);
@@ -922,6 +1176,9 @@ async fn run_one_shot(
         );
     }
     res?;
+    if let Some(err) = transcript_err {
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -1236,15 +1493,24 @@ mod tests {
         }
 
         let sid = Uuid::nil();
-        let completed_line = format_run_completed_ndjson(
-            sid,
-            "perturn",
-            "auto",
-            Some("anthropic/claude-sonnet-4"),
-            Some(0.0042),
-            1,
-        )
-        .expect("serialize run.completed");
+        let one_shot = OneShotSummary {
+            budget_exceeded: false,
+            aborted: false,
+            resolved_model: Some("anthropic/claude-sonnet-4".to_string()),
+            assistant_text: "hello world".to_string(),
+            called_tools: vec!["read".to_string(), "grep".to_string()],
+            cost_usd: Some(0.0042),
+            step_cost_usd: None,
+            turns: 1,
+            llm_steps: 2,
+            input_tokens: 100,
+            output_tokens: 25,
+            cache_read_tokens: 40,
+            cache_write_tokens: 10,
+            saw_tool_boundary: false,
+        };
+        let completed_line = format_run_completed_ndjson(sid, "perturn", "auto", &one_shot, None)
+            .expect("serialize run.completed");
         assert!(!completed_line.contains('\n'));
         let summary: Value = serde_json::from_str(&completed_line).expect("valid json");
         assert_eq!(summary["type"], "run.completed");
@@ -1252,8 +1518,160 @@ mod tests {
         assert_eq!(summary["provider"], "perturn");
         assert_eq!(summary["model"], "auto");
         assert_eq!(summary["resolved_model"], "anthropic/claude-sonnet-4");
+        assert_eq!(summary["assistant_text"], "hello world");
+        assert_eq!(summary["called_tools"], serde_json::json!(["read", "grep"]));
         assert_eq!(summary["cost_usd"], 0.0042);
         assert_eq!(summary["turns"], 1);
+        assert_eq!(summary["llm_steps"], 2);
+        assert_eq!(summary["usage"]["input_tokens"], 100);
+        assert_eq!(summary["usage"]["output_tokens"], 25);
+        assert_eq!(summary["usage"]["cache_read_tokens"], 40);
+        assert_eq!(summary["usage"]["cache_write_tokens"], 10);
+        assert_eq!(summary["aborted"], false);
+        assert!(summary.get("error").is_none());
+
+        let err_line =
+            format_run_completed_ndjson(sid, "perturn", "auto", &one_shot, Some("upstream 503"))
+                .expect("serialize run.completed with error");
+        let err_summary: Value = serde_json::from_str(&err_line).expect("valid json");
+        assert_eq!(err_summary["aborted"], true);
+        assert_eq!(err_summary["error"], "upstream 503");
+    }
+
+    #[test]
+    fn transcript_out_json_is_compatible_with_eval_transcript() {
+        let sid = Uuid::nil();
+        let one_shot = OneShotSummary {
+            budget_exceeded: false,
+            aborted: true,
+            resolved_model: Some("openai/gpt-5".to_string()),
+            assistant_text: "All tests pass.".to_string(),
+            called_tools: vec!["read".to_string(), "bash".to_string()],
+            cost_usd: Some(0.0125),
+            step_cost_usd: None,
+            turns: 2,
+            llm_steps: 3,
+            input_tokens: 500,
+            output_tokens: 120,
+            cache_read_tokens: 200,
+            cache_write_tokens: 50,
+            saw_tool_boundary: false,
+        };
+        let dir = env::temp_dir().join(format!("perturn-transcript-test-{}", Uuid::new_v4()));
+        let out_path = dir.join("nested").join("transcript.json");
+        write_transcript_out(&out_path, sid, "perturn", "auto", &one_shot, None)
+            .expect("write transcript");
+        // Verify atomic overwrite when destination already exists and optional error field compatibility.
+        write_transcript_out(
+            &out_path,
+            sid,
+            "perturn",
+            "auto",
+            &one_shot,
+            Some("aborted by budget"),
+        )
+        .expect("overwrite transcript atomically");
+
+        let raw = std::fs::read_to_string(&out_path).expect("read transcript");
+        let _ = std::fs::remove_dir_all(&dir);
+        let parsed: Vec<perturn_core::EvalTranscript> =
+            serde_json::from_str(&raw).expect("compatible with perturn_core::EvalTranscript");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].assistant_text, "All tests pass.");
+        assert_eq!(parsed[0].called_tools, vec!["read", "bash"]);
+        assert_eq!(parsed[0].turns, 2);
+        assert_eq!(parsed[0].cost_usd, Some(0.0125));
+
+        let raw_val: Value = serde_json::from_str(&raw).expect("valid json array");
+        assert_eq!(raw_val[0]["session_id"], sid.to_string());
+        assert_eq!(raw_val[0]["provider"], "perturn");
+        assert_eq!(raw_val[0]["model"], "auto");
+        assert_eq!(raw_val[0]["resolved_model"], "openai/gpt-5");
+        assert_eq!(raw_val[0]["llm_steps"], 3);
+        assert_eq!(raw_val[0]["usage"]["input_tokens"], 500);
+        assert_eq!(raw_val[0]["usage"]["output_tokens"], 120);
+        assert_eq!(raw_val[0]["usage"]["cache_read_tokens"], 200);
+        assert_eq!(raw_val[0]["usage"]["cache_write_tokens"], 50);
+        assert_eq!(raw_val[0]["aborted"], true);
+        assert_eq!(raw_val[0]["error"], "aborted by budget");
+    }
+
+    #[test]
+    fn one_shot_summary_tracks_mid_turn_budget_and_separates_text_across_tool_boundaries() {
+        let cancel = CancellationToken::new();
+        let mut summary = OneShotSummary::default();
+
+        summary.record_event(
+            &AgentEvent::ModelResolved {
+                model: "anthropic/claude-sonnet-4".to_string(),
+                tier: Some("mid".to_string()),
+                cost_usd: Some(0.03),
+            },
+            Some(0.05),
+            &cancel,
+        );
+        assert!(!summary.budget_exceeded);
+        assert!(!cancel.is_cancelled());
+        assert_eq!(summary.llm_steps, 1);
+
+        summary.record_event(
+            &AgentEvent::MessageDelta {
+                turn_id: "t1".to_string(),
+                text: "Checking Cargo.toml...".to_string(),
+            },
+            Some(0.05),
+            &cancel,
+        );
+        summary.record_event(
+            &AgentEvent::ToolStarted {
+                turn_id: "t1".to_string(),
+                tool_use_id: "c1".to_string(),
+                name: "read".to_string(),
+                summary: "read Cargo.toml".to_string(),
+            },
+            Some(0.05),
+            &cancel,
+        );
+        summary.record_event(
+            &AgentEvent::ToolFinished {
+                turn_id: "t1".to_string(),
+                tool_use_id: "c1".to_string(),
+                name: "read".to_string(),
+                is_error: false,
+                duration_ms: 5,
+                diff: None,
+                overflow_path: None,
+                images: Vec::new(),
+            },
+            Some(0.05),
+            &cancel,
+        );
+        summary.record_event(
+            &AgentEvent::ModelResolved {
+                model: "anthropic/claude-sonnet-4".to_string(),
+                tier: Some("mid".to_string()),
+                cost_usd: Some(0.04),
+            },
+            Some(0.05),
+            &cancel,
+        );
+        assert!(summary.budget_exceeded);
+        assert!(cancel.is_cancelled());
+        assert_eq!(summary.llm_steps, 2);
+        assert!((summary.effective_cost_usd().unwrap_or(0.0) - 0.07).abs() < 1e-9);
+
+        summary.record_event(
+            &AgentEvent::MessageDelta {
+                turn_id: "t1".to_string(),
+                text: r#"{"ok":true}"#.to_string(),
+            },
+            Some(0.05),
+            &cancel,
+        );
+        assert_eq!(
+            summary.assistant_text,
+            "Checking Cargo.toml...\n{\"ok\":true}"
+        );
     }
 
     #[test]
@@ -1273,6 +1691,32 @@ mod tests {
         )
         .expect("windows restricted env warns instead of failing");
         assert!(win_warn.as_deref().is_some_and(|w| w.contains("[warning]")));
+
+        for mode in [
+            SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::WorkspaceOffline,
+        ] {
+            let job_warn = check_auto_approve_sandbox(true, mode, SandboxBackend::WindowsJobObject)
+                .expect("windows job object warns instead of failing");
+            assert!(
+                job_warn
+                    .as_deref()
+                    .is_some_and(|w| w.contains("[warning]") && w.contains("Win32 Job Objects")),
+                "expected [warning] for WindowsJobObject in mode {mode}, got {job_warn:?}"
+            );
+            assert!(
+                check_auto_approve_sandbox(false, mode, SandboxBackend::WindowsJobObject)
+                    .expect("non-yes ok")
+                    .is_none()
+            );
+        }
+        assert!(
+            check_auto_approve_sandbox(true, SandboxMode::Off, SandboxBackend::WindowsJobObject)
+                .expect("sandbox off ok")
+                .is_none()
+        );
+
         assert!(
             check_auto_approve_sandbox(
                 true,

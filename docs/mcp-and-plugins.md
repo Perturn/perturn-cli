@@ -81,8 +81,10 @@ Bundled directly inside the `perturn` binary (install offline with zero network 
 | --- | --- | --- |
 | **Git Workflow** | `perturn plugin install official:git-workflow` | `/commit`, `/pr`, `/review` slash commands, read-only `pr-reviewer` subagent, and git hygiene rules. |
 | **Code Quality** | `perturn plugin install official:code-quality` | `/lint`, `/format` slash commands and engineering quality rules. |
-| **Security Guard** | `perturn plugin install official:security-guard` | Security rules + cross-platform `before_tool_call` hook blocking `.env` edits, `rm -rf /`, and `git push --force`. |
+| **Security Guard** | `perturn plugin install official:security-guard` | Security rules + cross-platform `before_tool_call` hook blocking `.env` edits (`edit`, `write`, `apply_patch`), `rm -rf /`, and `git push --force`. |
 | **Perturn Team** | `perturn plugin install official:perturn-team` | `/board`, `/handoff`, `/standup` slash commands and team collaboration skills. |
+| **Rust Dev** | `perturn plugin install official:rust-dev` | `/cargo-check`, `/clippy-fix`, `/test-crate` slash commands, read-only `rust-auditor` subagent, and Rust workspace rules. |
+| **Test Engineer** | `perturn plugin install official:test-engineer` | `/gen-tests`, `/tdd`, `/flaky-hunt` slash commands, read-only `coverage-auditor` subagent, and deterministic testing rules. |
 
 ### Installing External & Claude Code-Compatible Plugins
 
@@ -139,24 +141,20 @@ secrets = ["RELEASE_WEBHOOK_URL"]
 [[commands]]
 name = "changelog"
 description = "Draft release notes since the last git tag"
-prompt = """
-Inspect git log since the latest tag and draft concise release notes.
-Focus area: $ARGUMENTS
-"""
+prompt_file = "commands/changelog.md"
 
 [[agents]]
 name = "release-auditor"
 description = "Read-only release readiness checker"
 read_only = true
-system_prompt = "Audit version numbers, tests, and breaking changes without modifying files."
+prompt_file = "agents/release-auditor.md"
 
 [[hooks]]
 # Supported lifecycle events (9):
 #   before_turn | before_tool_call | after_tool_result | after_turn
 #   session_start | pre_compact | post_compact | on_stop | subagent_stop
 event = "before_tool_call"
-command = "python3"
-args = ["hooks/check_tool.py"]
+command = ["python3", "hooks/check_tool.py"]
 timeout_ms = 15000
 ```
 

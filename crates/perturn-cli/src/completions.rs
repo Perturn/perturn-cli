@@ -46,7 +46,7 @@ _perturn_completions() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
     local subcommands="login connect refresh token logout sessions mcp plugin trust update eval config doctor models completions acp worktree batch"
-    local top_flags="-p --print --mode --theme --turn-mode --effort --sandbox --no-redact -y --yes -w --worktree --worktree-name --worktree-merge --max-turns --max-budget-usd --output-schema --resume --provider --model --cwd -h --help -V --version"
+    local top_flags="-p --print --mode --theme --turn-mode --effort --sandbox --no-redact -y --yes -w --worktree --worktree-name --worktree-merge --max-turns --max-budget-usd --output-schema --transcript-out --resume --provider --model --cwd --tools --no-mcp -h --help -V --version"
 
     subcmd=""
     local i
@@ -88,7 +88,7 @@ _perturn_completions() {
             COMPREPLY=( $(compgen -d -- "${cur}") )
             return 0
             ;;
-        --output-schema|--transcript)
+        --output-schema|--transcript|--transcript-out|--tasks-file)
             COMPREPLY=( $(compgen -f -- "${cur}") )
             return 0
             ;;
@@ -198,10 +198,13 @@ _perturn() {
         '--max-turns[Maximum tool-call steps per turn]:turns:' \
         '--max-budget-usd[Abort headless run if spend exceeds USD cap]:usd:' \
         '--output-schema[Path to JSON Schema file for structured output]:file:_files' \
+        '--transcript-out[Path to write headless run transcript JSON]:file:_files' \
         '--resume[Resume an existing session by UUID]:uuid:' \
         '--provider[Override active provider]:provider:(perturn openai anthropic gemini openrouter ollama)' \
         '--model[Override active model identifier]:model:' \
         '--cwd[Working directory for the agent session]:directory:_directories' \
+        '--tools[Comma-separated allowlist of built-in tool names]:tools:' \
+        '--no-mcp[Disable MCP servers and RPC plugins for this session]' \
         '(-h --help)'{-h,--help}'[Print help]' \
         '(-V --version)'{-V,--version}'[Print version]' \
         '1:command:->cmd' \
@@ -306,6 +309,25 @@ _perturn() {
                 completions)
                     _values 'shell' bash zsh fish powershell
                     ;;
+                worktree)
+                    local -a worktree_cmds
+                    worktree_cmds=(
+                        'list:List active git worktrees'
+                        'create:Create a new isolated git worktree'
+                        'diff:Print full unified diff of a worktree'
+                        'merge:Safely merge worktree changes into primary checkout'
+                        'remove:Remove an isolated worktree and delete its branch'
+                        'prune:Prune finished Perturn worktrees'
+                    )
+                    _describe -t commands 'worktree actions' worktree_cmds
+                    ;;
+                batch)
+                    _arguments \
+                        '--tasks-file[Path to JSON or TOML tasks file]:file:_files' \
+                        '(-j --concurrency)'{-j,--concurrency}'[Maximum parallel worktree agents]:count:' \
+                        '--merge[Auto-merge clean worktree changes back into primary checkout]' \
+                        '--keep-unchanged[Preserve worktrees even when no changes were made]'
+                    ;;
             esac
             ;;
     esac
@@ -336,10 +358,13 @@ complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" 
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l max-turns -r -d 'Maximum tool-call steps per turn'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l max-budget-usd -r -d 'Abort headless run if USD spend exceeds cap'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l output-schema -r -F -d 'Path to JSON Schema file for structured output'
+complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l transcript-out -r -F -d 'Path to write headless run transcript JSON'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l resume -r -d 'Resume an existing session by UUID'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l provider -x -a 'perturn openai anthropic gemini openrouter ollama' -d 'Override active provider'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l model -r -d 'Override active model identifier'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l cwd -r -a '(__fish_complete_directories)' -d 'Working directory for the agent session'
+complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l tools -r -d 'Comma-separated allowlist of built-in tool names'
+complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -l no-mcp -d 'Disable MCP servers and RPC plugins for this session'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -s h -l help -d 'Print help'
 complete -c perturn -n "not __fish_seen_subcommand_from $__perturn_subcommands" -s V -l version -d 'Print version'
 
@@ -397,6 +422,12 @@ complete -c perturn -n '__fish_seen_subcommand_from models' -s f -l filter -r -d
 complete -c perturn -n '__fish_seen_subcommand_from models' -l json -d 'Emit machine-readable JSON'
 
 complete -c perturn -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish powershell'
+complete -c perturn -n '__fish_seen_subcommand_from worktree' -a 'list create diff merge remove prune'
+
+complete -c perturn -n '__fish_seen_subcommand_from batch' -l tasks-file -r -F -d 'Path to JSON or TOML tasks file'
+complete -c perturn -n '__fish_seen_subcommand_from batch' -s j -l concurrency -r -d 'Maximum parallel worktree agents'
+complete -c perturn -n '__fish_seen_subcommand_from batch' -l merge -d 'Auto-merge clean worktree changes back into primary checkout'
+complete -c perturn -n '__fish_seen_subcommand_from batch' -l keep-unchanged -d 'Preserve worktrees even when no changes were made'
 "#;
 
 const POWERSHELL_COMPLETION: &str = r#"# PowerShell completion for perturn
@@ -444,10 +475,13 @@ Register-ArgumentCompleter -Native -CommandName perturn -ScriptBlock {
         @{ Name = '--max-turns';      Tip = 'Maximum tool-call steps per turn' }
         @{ Name = '--max-budget-usd'; Tip = 'Abort headless run if USD spend exceeds cap' }
         @{ Name = '--output-schema';  Tip = 'Path to JSON Schema file for structured output' }
+        @{ Name = '--transcript-out'; Tip = 'Path to write headless run transcript JSON' }
         @{ Name = '--resume';         Tip = 'Resume an existing session by UUID' }
         @{ Name = '--provider';       Tip = 'Override active provider' }
         @{ Name = '--model';          Tip = 'Override active model identifier' }
         @{ Name = '--cwd';            Tip = 'Working directory for the agent session' }
+        @{ Name = '--tools';          Tip = 'Comma-separated allowlist of built-in tool names' }
+        @{ Name = '--no-mcp';         Tip = 'Disable MCP servers and RPC plugins for this session' }
         @{ Name = '--help';           Tip = 'Print help' }
         @{ Name = '--version';        Tip = 'Print version' }
     )
@@ -559,10 +593,13 @@ mod tests {
         "--max-turns",
         "--max-budget-usd",
         "--output-schema",
+        "--transcript-out",
         "--resume",
         "--provider",
         "--model",
         "--cwd",
+        "--tools",
+        "--no-mcp",
     ];
 
     #[test]
@@ -633,5 +670,36 @@ mod tests {
         let ps = generate_completion_script(CompletionShell::Powershell);
         assert!(ps.contains("'--mode'      = @('tui', 'repl', 'print', 'json', 'rpc', 'acp')"));
         assert!(ps.contains("'acp'         = @('--help')"));
+
+        let zsh = generate_completion_script(CompletionShell::Zsh);
+        for item in [
+            "worktree)",
+            "list:",
+            "create:",
+            "diff:",
+            "merge:",
+            "remove:",
+            "prune:",
+            "batch)",
+            "--tasks-file",
+            "--concurrency",
+            "--merge",
+            "--keep-unchanged",
+        ] {
+            assert!(zsh.contains(item), "zsh completion missing `{item}`");
+        }
+
+        let fish = generate_completion_script(CompletionShell::Fish);
+        for item in [
+            "__fish_seen_subcommand_from worktree",
+            "list create diff merge remove prune",
+            "__fish_seen_subcommand_from batch",
+            "-l tasks-file",
+            "-l concurrency",
+            "-l merge",
+            "-l keep-unchanged",
+        ] {
+            assert!(fish.contains(item), "fish completion missing `{item}`");
+        }
     }
 }

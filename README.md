@@ -21,7 +21,7 @@ An open-source, high-performance CLI AI coding agent written in Rust for [Pertur
 - **MCP & Perturn MCP Gateway Proxy (`perturn-mcp`):**
   - Native stdio and Streamable HTTP/SSE transports, MCP 2025-06-18 OAuth 2.1 PKCE browser flow, OS-keychain bearer tokens, TOFU SHA-256 tool pinning, per-tool `Allow / Ask / Deny` policies, and first-class **Perturn MCP Proxy** (`<team_url>/mcp`) support via `/mcp` and `perturn mcp`.
 - **Plugin ecosystem (`perturn-plugins`):**
-  - Native `plugin.toml` plugins + **Claude Code plugin compatibility** (`.claude-plugin/plugin.json`, `commands/*.md`, `agents/*.md`, `skills/*/SKILL.md`, `rules/*.md`, `hooks/hooks.json`), stdio JSON-RPC plugins, official built-in plugins (`git-workflow`, `code-quality`, `security-guard`, `perturn-team`), and safe HTTPS/GitHub installs (`perturn plugin install github:owner/repo[@ref]`).
+  - Native `plugin.toml` plugins + **Claude Code plugin compatibility** (`.claude-plugin/plugin.json`, `commands/*.md`, `agents/*.md`, `skills/*/SKILL.md`, `rules/*.md`, `hooks/hooks.json`), stdio JSON-RPC plugins, 6 official built-in plugins (`git-workflow`, `code-quality`, `security-guard`, `perturn-team`, `rust-dev`, `test-engineer`), and safe HTTPS/GitHub installs (`perturn plugin install github:owner/repo[@ref]`).
 - **Hardened agent harness (`perturn-core` & `perturn-tools`):**
   - First-class typed `TurnMode` (`agent`, `ask`, `plan`, `edit`), granular glob permission rules, atomic multi-file `apply_patch`, automatic post-edit LSP diagnostics (Rust, TypeScript/JS, Python, Go), automatic pre-turn checkpoints & `/rewind`, isolated `--worktree` git checkouts, background `/tasks`, persistent `/memory`, SSRF-hardened web fetch/search, and OS-level subprocess sandboxing.
   - Open rules & skills discovery (`AGENTS.md`, `CLAUDE.md`, path-scoped `.perturn/rules/*.md`, lazy monorepo subdirectory rules, and portable `SKILL.md` packs across `~/.agents/skills`, `~/.claude/skills`, and `~/.perturn/skills` with `load_skill` + `/<skill>`).
@@ -29,13 +29,13 @@ An open-source, high-performance CLI AI coding agent written in Rust for [Pertur
   - Reasoning effort controls (`off|low|medium|high|max` via `--effort`, `/effort`, or `Shift+Tab`) mapped natively across all 4 wire protocols.
   - SQLite WAL session store (`~/.perturn/sessions.db`) with `/fork`, `/export`, auto-compaction checkpoints (`fast_model`), and legacy `pi` JSONL import (`perturn sessions import-legacy`).
   - Security-first storage: OS credential stores (Windows DPAPI with volatile zero-wipe / macOS Keychain / Linux Secret Service), `0700`/`0600` private permissions, scrubbed subprocess environments, and SHA-256 workspace trust pins (`perturn trust`).
-- **Bidirectional JSON-RPC v2 (`--mode rpc`) & Agent Client Protocol (`perturn acp`):** Versioned Extension Host protocol (`2.0`) for Perturn Desktop/Mobile plus a native **ACP v1** stdio server for Zed, JetBrains IDEs, Neovim, and Emacs.
-- **OS command sandboxing (`--sandbox`, `/sandbox`):** Explicit `off` / `read-only` / `workspace-write` / `workspace-offline` isolation via Linux `bwrap`, macOS Seatbelt (`sandbox-exec`), and Windows restricted execution + comprehensive secret env scrubbing.
+- **Bidirectional JSON-RPC v2 (`--mode rpc`) & Agent Client Protocol (`perturn acp`):** Versioned Extension Host protocol (`2.0`) for Perturn Desktop/Mobile plus a native **ACP v1** stdio server for Zed, JetBrains IDEs, Neovim, and Emacs (with slash-command & skill advertisement, `session/list`, structured diffs, and live plan/worktree progress).
+- **OS command sandboxing (`--sandbox`, `/sandbox`):** Explicit `off` / `read-only` / `workspace-write` / `workspace-offline` isolation via Linux `bwrap`, macOS Seatbelt (`sandbox-exec`), and native Windows Win32 Job Objects (process-tree `KILL_ON_JOB_CLOSE`, active-process cap, full UI/clipboard restrictions, Restricted PowerShell policy) + comprehensive secret env scrubbing.
 - **Expanded hook lifecycle & custom statusline:** `session_start`, `pre_compact`, `post_compact`, `on_stop`, and `subagent_stop` hooks (native + Claude Code `hooks.json` compatible) plus a global `statusline_command` footer hook.
 - **Parallel worktree fan-out (`/batch`) & full worktree management (`perturn worktree`, `/worktree`):** Fan out independent subtasks across isolated `git worktree` agents concurrently with live subagents-strip progress and conflict-safe merge-back, plus first-class `list`/`create`/`diff`/`merge`/`remove`/`prune` worktree management and `-w`/`--worktree [--worktree-name] [--worktree-merge]`.
 - **Native terminal graphics (`/graphics`):** Auto-detected Kitty Graphics APC, iTerm2 OSC 1337, and Sixel DCS inline image rendering (for Ghostty, Kitty, WezTerm, iTerm2, foot) with automatic `tmux`/`screen` safety and universal truecolor half-block (`▀`) fallback.
-- **CI, telemetry & self-update:** Streaming NDJSON (`--mode json`), `--max-turns`, `--max-budget-usd`, `--output-schema`, OTLP traces, deterministic `perturn eval`, and SHA-256 verified `perturn update`.
-- **MIT licensed:** `unsafe_code = "deny"` across all 10 crates and strict permissive license checking via `deny.toml`.
+- **CI, telemetry & self-update:** Streaming NDJSON (`--mode json`), `--max-turns`, `--max-budget-usd`, `--output-schema`, `--transcript-out`, `Retry-After` jittered backoff, OTLP traces, deterministic `perturn eval`, and SHA-256 verified `perturn update`.
+- **MIT licensed:** `unsafe_code = "deny"` across all 10 crates (with two small audited `#[cfg(windows)]` Win32 FFI modules for DPAPI and Job Objects) and strict permissive license checking via `deny.toml`.
 
 ## Installation
 
@@ -116,7 +116,7 @@ perturn --sandbox workspace-offline -p "run cargo test --offline"
 # MCP servers & Perturn MCP Proxy
 perturn mcp list
 perturn mcp tools perturn
-perturn mcp add my-server -- https://mcp.example.com
+perturn mcp add my-server --url https://mcp.example.com
 
 # Plugins (official, GitHub, HTTPS, or local path)
 perturn plugin install official:security-guard

@@ -161,6 +161,9 @@ impl RulesAndSkills {
     }
 
     fn ingest_skills_dir(&mut self, dir: &Path) {
+        let Ok(canonical_root) = fs::canonicalize(dir) else {
+            return;
+        };
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
@@ -173,7 +176,12 @@ impl RulesAndSkills {
 
         for skill_dir in dirs {
             let skill_md = skill_dir.join("SKILL.md");
-            let Ok(raw) = fs::read_to_string(&skill_md) else {
+            let Ok(verified_md) =
+                verify_skill_path_containment(&canonical_root, &skill_dir, &skill_md)
+            else {
+                continue;
+            };
+            let Ok(raw) = fs::read_to_string(&verified_md) else {
                 continue;
             };
             let (fm, body) = split_frontmatter(&raw);
@@ -229,7 +237,24 @@ impl RulesAndSkills {
         let Some(skill) = self.find_skill(name) else {
             return Err(format!("unknown skill '{name}'"));
         };
-        let raw = fs::read_to_string(&skill.path).map_err(|e| {
+        let skill_dir = skill.path.parent().ok_or_else(|| {
+            format!(
+                "invalid skill path for '{}': {}",
+                skill.name,
+                skill.path.display()
+            )
+        })?;
+        let skills_root = skill_dir.parent().ok_or_else(|| {
+            format!(
+                "invalid skills root for '{}': {}",
+                skill.name,
+                skill.path.display()
+            )
+        })?;
+        let canonical_root = fs::canonicalize(skills_root)
+            .map_err(|e| format!("failed to resolve skills root for '{}': {e}", skill.name))?;
+        let verified_path = verify_skill_path_containment(&canonical_root, skill_dir, &skill.path)?;
+        let raw = fs::read_to_string(&verified_path).map_err(|e| {
             format!(
                 "failed to read skill '{}' at {}: {e}",
                 skill.name,
@@ -393,6 +418,37 @@ impl RulesAndSkills {
     pub fn active_subdir_rule_count(&self) -> usize {
         self.subdir_rules.len()
     }
+}
+
+fn verify_skill_path_containment(
+    canonical_skills_root: &Path,
+    skill_dir: &Path,
+    skill_md: &Path,
+) -> Result<PathBuf, String> {
+    let canonical_dir = fs::canonicalize(skill_dir).map_err(|e| {
+        format!(
+            "failed to resolve skill directory {}: {e}",
+            skill_dir.display()
+        )
+    })?;
+    if !canonical_dir.starts_with(canonical_skills_root) {
+        return Err(format!(
+            "refusing to load skill directory '{}' escaping skills root '{}'",
+            skill_dir.display(),
+            canonical_skills_root.display()
+        ));
+    }
+    let canonical_md = fs::canonicalize(skill_md)
+        .map_err(|e| format!("failed to resolve SKILL.md {}: {e}", skill_md.display()))?;
+    if !canonical_md.starts_with(canonical_skills_root) || !canonical_md.starts_with(&canonical_dir)
+    {
+        return Err(format!(
+            "refusing to load SKILL.md '{}' escaping skills root '{}'",
+            skill_md.display(),
+            canonical_skills_root.display()
+        ));
+    }
+    Ok(canonical_md)
 }
 
 fn split_frontmatter(input: &str) -> (Option<&str>, &str) {
@@ -687,5 +743,51 @@ mod tests {
 
         let missing = loaded.load_skill_body("does-not-exist");
         assert!(missing.is_err());
+    }
+
+    #[test]
+    fn skill_containment_rejects_escaping_paths_and_symlinks() {
+        let ws = tempdir().expect("workspace");
+        let outside = tempdir().expect("outside");
+        let skills_root = ws.path().join(".perturn").join("skills");
+        let safe_dir = skills_root.join("safe");
+        fs::create_dir_all(&safe_dir).expect("mkdir safe");
+        let safe_md = safe_dir.join("SKILL.md");
+        fs::write(&safe_md, "---\nname: safe\n---\nSafe skill body.\n").expect("write safe");
+
+        let outside_dir = outside.path().join("escaped-skill");
+        fs::create_dir_all(&outside_dir).expect("mkdir outside");
+        let outside_md = outside_dir.join("SKILL.md");
+        fs::write(&outside_md, "---\nname: secret\n---\nTOP SECRET\n").expect("write outside");
+
+        let canonical_root = fs::canonicalize(&skills_root).expect("canon root");
+        assert!(verify_skill_path_containment(&canonical_root, &safe_dir, &safe_md).is_ok());
+        assert!(verify_skill_path_containment(&canonical_root, &outside_dir, &outside_md).is_err());
+        assert!(verify_skill_path_containment(&canonical_root, &safe_dir, &outside_md).is_err());
+
+        // Also test real OS symlink escape when symlink creation is permitted.
+        let link_file_dir = skills_root.join("linked-file");
+        fs::create_dir_all(&link_file_dir).expect("mkdir linked-file");
+        let linked_md = link_file_dir.join("SKILL.md");
+        let linked_dir = skills_root.join("linked-dir");
+
+        #[cfg(unix)]
+        let file_link_res = std::os::unix::fs::symlink(&outside_md, &linked_md);
+        #[cfg(windows)]
+        let file_link_res = std::os::windows::fs::symlink_file(&outside_md, &linked_md);
+
+        #[cfg(unix)]
+        let dir_link_res = std::os::unix::fs::symlink(&outside_dir, &linked_dir);
+        #[cfg(windows)]
+        let dir_link_res = std::os::windows::fs::symlink_dir(&outside_dir, &linked_dir);
+
+        if file_link_res.is_ok() || dir_link_res.is_ok() {
+            let loaded = RulesAndSkills::discover(ws.path(), None);
+            assert!(
+                loaded.find_skill("secret").is_none(),
+                "escaping symlinked SKILL.md or skill dir must not be discovered"
+            );
+            assert!(loaded.find_skill("safe").is_some());
+        }
     }
 }

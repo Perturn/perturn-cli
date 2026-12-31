@@ -268,8 +268,9 @@ pub fn list_worktrees(repo_root: &Path) -> Result<Vec<WorktreeEntry>, String> {
     Ok(entries)
 }
 
-/// Resolves a non-main git worktree by exact branch name, `perturn/wt-` suffix, or directory path.
-/// Refuses to target the primary checkout so destructive actions can never remove or merge `main`.
+/// Resolves a Perturn-managed git worktree (`perturn/wt-*`) by exact branch name, `perturn/wt-`
+/// suffix, or directory path. Refuses to target the primary checkout or any non-Perturn worktree
+/// so destructive actions can never touch user-managed branches or checkouts.
 pub fn resolve_worktree_target(repo_root: &Path, target: &str) -> Result<WorktreeHandle, String> {
     let needle = target.trim();
     if needle.is_empty() {
@@ -301,6 +302,12 @@ pub fn resolve_worktree_target(repo_root: &Path, target: &str) -> Result<Worktre
             if entry.is_main {
                 return Err(format!(
                     "refusing to target primary checkout '{}' as a temporary worktree",
+                    entry.path.display()
+                ));
+            }
+            if !entry.is_perturn {
+                return Err(format!(
+                    "refusing to target non-Perturn worktree '{}' (only perturn/wt-* worktrees may be managed)",
                     entry.path.display()
                 ));
             }
@@ -595,5 +602,52 @@ mod tests {
 
         remove_worktree(&handle).expect("remove wt");
         assert!(!handle.path.exists());
+    }
+
+    #[test]
+    fn resolve_worktree_target_rejects_non_perturn_worktrees() {
+        let repo = tempdir().expect("temp repo");
+        run_git(repo.path(), &["init"]).expect("git init");
+        run_git(repo.path(), &["config", "user.email", "test@perturn.ai"]).expect("email");
+        run_git(repo.path(), &["config", "user.name", "Perturn Test"]).expect("name");
+        fs::write(repo.path().join("seed.txt"), "seed\n").expect("seed");
+        run_git(repo.path(), &["add", "seed.txt"]).expect("add");
+        run_git(repo.path(), &["commit", "-m", "init"]).expect("commit");
+
+        let user_wt_parent = tempdir().expect("user wt parent");
+        let user_wt_path = user_wt_parent.path().join("user-feature-wt");
+        let user_wt_str = user_wt_path.to_string_lossy().into_owned();
+        run_git(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/user-work",
+                &user_wt_str,
+                "HEAD",
+            ],
+        )
+        .expect("create non-perturn worktree");
+
+        let err_by_branch = resolve_worktree_target(repo.path(), "feature/user-work")
+            .expect_err("non-perturn branch must be rejected");
+        assert!(
+            err_by_branch.contains("non-Perturn"),
+            "unexpected error: {err_by_branch}"
+        );
+
+        let err_by_dir = resolve_worktree_target(repo.path(), "user-feature-wt")
+            .expect_err("non-perturn directory name must be rejected");
+        assert!(
+            err_by_dir.contains("non-Perturn"),
+            "unexpected error: {err_by_dir}"
+        );
+
+        // Clean up user worktree
+        let _ = run_git(
+            repo.path(),
+            &["worktree", "remove", "--force", &user_wt_str],
+        );
     }
 }

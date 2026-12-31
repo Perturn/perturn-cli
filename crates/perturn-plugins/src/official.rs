@@ -1,5 +1,6 @@
 //! Built-in official Perturn plugin packs (`git-workflow`, `code-quality`, `security-guard`,
-//! `perturn-team`) and starter scaffolding for `perturn plugin create <name> --template ...`.
+//! `perturn-team`, `rust-dev`, `test-engineer`) and starter scaffolding for
+//! `perturn plugin create <name> --template ...`.
 
 #![allow(clippy::needless_raw_string_hashes)]
 
@@ -33,12 +34,22 @@ pub const OFFICIAL_PLUGINS: &[OfficialPluginInfo] = &[
     OfficialPluginInfo {
         id: "security-guard",
         name: "Security Guard",
-        description: "Security rules plus cross-platform hook blocking .env edits, rm -rf /, and git push --force",
+        description: "Security rules plus cross-platform hook blocking .env edits/patches, rm -rf /, and git push --force",
     },
     OfficialPluginInfo {
         id: "perturn-team",
         name: "Perturn Team",
         description: "Team workflow commands (/board, /handoff, /standup) and Perturn team collaboration skills",
+    },
+    OfficialPluginInfo {
+        id: "rust-dev",
+        name: "Rust Dev",
+        description: "Rust workspace commands (/cargo-check, /clippy-fix, /test-crate), read-only rust-auditor subagent, and Rust safety rules",
+    },
+    OfficialPluginInfo {
+        id: "test-engineer",
+        name: "Test Engineer",
+        description: "Testing commands (/gen-tests, /tdd, /flaky-hunt), read-only coverage-auditor subagent, and deterministic testing rules",
     },
 ];
 
@@ -87,6 +98,8 @@ pub fn install_official_plugin(dest_dir: &Path, name: &str) -> Result<PathBuf, P
         "code-quality" => write_code_quality(&target)?,
         "security-guard" => write_security_guard(&target)?,
         "perturn-team" => write_perturn_team(&target)?,
+        "rust-dev" => write_rust_dev(&target)?,
+        "test-engineer" => write_test_engineer(&target)?,
         other => {
             let names: Vec<&str> = OFFICIAL_PLUGINS.iter().map(|p| p.id).collect();
             return Err(PluginError::NotFound(format!(
@@ -325,7 +338,7 @@ secrets = []
 
 [[hooks]]
 event = "before_tool_call"
-matcher = "{{edit,write,bash}}"
+matcher = "{{edit,write,apply_patch,bash}}"
 {hook_cmd_toml}
 timeout_ms = 15000
 "#
@@ -435,6 +448,191 @@ When preparing team updates or handoffs:
         "rules/team-workflow.md",
         r#"- Document non-obvious architecture decisions clearly in PR descriptions and handoff notes.
 - Always list exact verification commands executed before marking work ready for review.
+"#,
+    )?;
+    Ok(())
+}
+
+fn write_rust_dev(root: &Path) -> Result<(), PluginError> {
+    write_plugin_file(
+        root,
+        "plugin.toml",
+        r#"[plugin]
+id = "rust-dev"
+name = "Rust Dev"
+version = "1.0.0"
+description = "Rust workspace commands (/cargo-check, /clippy-fix, /test-crate), read-only rust-auditor subagent, and Rust safety rules"
+license = "MIT"
+min_perturn_version = "0.1.0"
+
+[capabilities]
+filesystem = "workspace-write"
+shell = ["cargo", "rustc", "rustfmt"]
+network = []
+secrets = []
+
+[[commands]]
+name = "cargo-check"
+description = "Run cargo check across workspace targets and diagnose compiler errors"
+prompt_file = "commands/cargo-check.md"
+
+[[commands]]
+name = "clippy-fix"
+description = "Run cargo clippy with pedantic/warnings-as-errors and fix findings cleanly"
+prompt_file = "commands/clippy-fix.md"
+
+[[commands]]
+name = "test-crate"
+description = "Run targeted cargo test suites for a crate or test filter and fix failures"
+prompt_file = "commands/test-crate.md"
+
+[[agents]]
+name = "rust-auditor"
+description = "Read-only Rust safety and concurrency auditor checking unsafe, panic paths, error handling, and async lock hazards"
+prompt_file = "agents/rust-auditor.md"
+tools = ["read", "grep", "glob"]
+read_only = true
+"#,
+    )?;
+
+    write_plugin_file(
+        root,
+        "commands/cargo-check.md",
+        r#"Run `cargo check --workspace --all-targets` (or narrow to the requested package/target: $ARGUMENTS).
+Explain root causes for any compiler errors (lifetimes, trait bounds, borrow conflicts, feature flags) and apply minimal, idiomatic fixes without adding `unsafe` or suppressing errors.
+"#,
+    )?;
+
+    write_plugin_file(
+        root,
+        "commands/clippy-fix.md",
+        r#"Run `cargo clippy --workspace --all-targets -- -D warnings` (or scoped to: $ARGUMENTS).
+Fix every warning at its root cause rather than adding broad `#[allow(...)]` attributes. Re-run clippy to confirm zero warnings remain.
+"#,
+    )?;
+
+    write_plugin_file(
+        root,
+        "commands/test-crate.md",
+        r#"Run `cargo test` for the target crate or filter specified in `$ARGUMENTS` (defaulting to the crate containing recently modified files).
+Inspect any failing assertions, diagnose whether the bug is in implementation or test setup, apply the minimal fix, and re-run until all tests pass.
+"#,
+    )?;
+
+    write_plugin_file(
+        root,
+        "agents/rust-auditor.md",
+        r#"You are a strict, read-only Rust Safety & Concurrency Auditor.
+Inspect the specified Rust files or workspace crates using only read-only tools (`read`, `grep`, `glob`).
+Audit specifically for:
+1. Any `unsafe` blocks, FFI boundaries, or missing `// SAFETY:` invariants.
+2. Panic hazards in non-test production code: `.unwrap()`, `.expect()`, unchecked slice indexing (`[i]`), or integer overflow/underflow.
+3. Error-handling anti-patterns: swallowed `Result`/`Option` errors, overly broad `let _ =`, or missing context on I/O boundaries.
+4. Async concurrency hazards: holding `std::sync::MutexGuard`/`RwLockGuard` across `.await` points, blocking I/O inside async tasks without `spawn_blocking`, or unbounded channels/spawns.
+Never modify files; output prioritized findings (Critical / High / Medium / Low) with exact file paths, line numbers, and concrete remediation steps.
+"#,
+    )?;
+
+    write_plugin_file(
+        root,
+        "rules/rust-rules.md",
+        r#"- Never introduce `unsafe` code unless explicitly justified and permitted by workspace lints.
+- Avoid `.unwrap()` and `.expect()` in production paths; propagate structured errors with `?` and clear context.
+- Never hold `std::sync::Mutex` or `RwLock` guards across `.await` points; drop guards before awaiting or use async-aware primitives.
+- Keep `cargo clippy --all-targets -- -D warnings` clean without silencing legitimate pedantic lints.
+"#,
+    )?;
+    Ok(())
+}
+
+fn write_test_engineer(root: &Path) -> Result<(), PluginError> {
+    write_plugin_file(
+        root,
+        "plugin.toml",
+        r#"[plugin]
+id = "test-engineer"
+name = "Test Engineer"
+version = "1.0.0"
+description = "Test generation, TDD workflow, flaky-test hunting, read-only coverage-auditor subagent, and deterministic testing rules"
+license = "MIT"
+min_perturn_version = "0.1.0"
+
+[capabilities]
+filesystem = "workspace-write"
+shell = ["cargo", "npm", "pnpm", "pytest", "go"]
+network = []
+secrets = []
+
+[[commands]]
+name = "gen-tests"
+description = "Generate high-signal unit and edge-case tests for target files or functions"
+prompt_file = "commands/gen-tests.md"
+
+[[commands]]
+name = "tdd"
+description = "Follow a strict red-green-refactor test-driven development loop"
+prompt_file = "commands/tdd.md"
+
+[[commands]]
+name = "flaky-hunt"
+description = "Diagnose and eliminate sources of non-determinism or timing flakiness in tests"
+prompt_file = "commands/flaky-hunt.md"
+
+[[agents]]
+name = "coverage-auditor"
+description = "Read-only test coverage auditor identifying untested branches, error paths, and brittle assertions"
+prompt_file = "agents/coverage-auditor.md"
+tools = ["read", "grep", "glob"]
+read_only = true
+"#,
+    )?;
+
+    write_plugin_file(
+        root,
+        "commands/gen-tests.md",
+        r#"Inspect the target module, diff, or symbol specified in `$ARGUMENTS`.
+Write focused, deterministic unit tests covering normal behavior, boundary inputs, error paths, and regressions. Run the project's test suite to verify every new test passes reliably.
+"#,
+    )?;
+
+    write_plugin_file(
+        root,
+        "commands/tdd.md",
+        r#"Implement the requested behavior (`$ARGUMENTS`) using strict Red -> Green -> Refactor TDD:
+1. Red: write the smallest failing test that specifies the desired behavior and run it to observe the failure.
+2. Green: write the minimal production implementation to make the test pass.
+3. Refactor: clean up duplication and run the full relevant test suite to confirm everything stays green.
+"#,
+    )?;
+
+    write_plugin_file(
+        root,
+        "commands/flaky-hunt.md",
+        r#"Audit the target test suite (`$ARGUMENTS`) for non-determinism: wall-clock sleeps, shared temp files or ports, global env var mutation, unordered map iteration, or race conditions.
+Replace timing assumptions with deterministic synchronization, isolated tempdirs, ephemeral ports (`127.0.0.1:0`), and injected clocks, then re-run repeatedly to verify stability.
+"#,
+    )?;
+
+    write_plugin_file(
+        root,
+        "agents/coverage-auditor.md",
+        r#"You are a strict, read-only Test Coverage Auditor.
+Inspect source files and test suites using only read-only tools (`read`, `grep`, `glob`).
+Identify:
+1. High-risk untested branches, error handling paths, and boundary conditions.
+2. Brittle tests coupled to private implementation details, wall-clock timing, or external network access.
+3. Missing regression tests for recently changed code paths.
+Never modify files; return a concise, prioritized list of concrete test cases to add with exact file and symbol references.
+"#,
+    )?;
+
+    write_plugin_file(
+        root,
+        "rules/testing-rules.md",
+        r#"- Tests must be deterministic and offline-safe: never depend on external network services, fixed TCP ports, or wall-clock sleeps.
+- Isolate filesystem side effects with temporary directories and clean up all spawned background tasks.
+- Assert behavior and invariants clearly; avoid tautological assertions or silently skipping failures.
+- When fixing a bug, always include a regression test that would have failed before the fix.
 "#,
     )?;
     Ok(())
@@ -662,34 +860,291 @@ for raw in sys.stdin:
 
 const SECURITY_GUARD_SH: &str = r#"#!/bin/sh
 set -eu
-RAW="$(cat)"
-if printf '%s' "$RAW" | grep -qE '"tool_name"[[:space:]]*:[[:space:]]*"(edit|write)"'; then
-  PATH_VAL="$(printf '%s' "$RAW" | sed -n 's/.*"path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-  BASE="$(basename "$PATH_VAL" | tr '[:upper:]' '[:lower:]')"
-  case "$BASE" in
-    .env.example|.env.sample|.env.template) ;;
-    .env|.env.*)
-      printf '%s\n' '{"action":"block","reason":"security-guard: editing .env files is blocked"}'
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -c '
+import json, re, sys
+
+def is_blocked_env_path(raw):
+    if not isinstance(raw, str):
+        return False
+    s = raw.strip().replace("\\", "/")
+    if not s:
+        return False
+    stack = []
+    for seg in s.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if stack:
+                stack.pop()
+            continue
+        stack.append(seg)
+    if not stack:
+        return False
+    leaf = stack[-1].lower()
+    return (leaf == ".env" or leaf.startswith(".env.")) and leaf not in (
+        ".env.example", ".env.sample", ".env.template"
+    )
+
+raw = sys.stdin.read()
+if not raw.strip():
+    print("{\"action\":\"continue\"}")
+    sys.exit(0)
+try:
+    data = json.loads(raw)
+except Exception:
+    print("{\"action\":\"continue\"}")
+    sys.exit(0)
+
+if not isinstance(data, dict):
+    print("{\"action\":\"continue\"}")
+    sys.exit(0)
+
+tool = str(data.get("tool_name") or "").lower()
+inp = data.get("input") if isinstance(data.get("input"), dict) else {}
+
+if tool in ("edit", "write"):
+    if is_blocked_env_path(inp.get("path")):
+        print("{\"action\":\"block\",\"reason\":\"security-guard: editing .env files is blocked\"}")
+        sys.exit(0)
+elif tool == "apply_patch":
+    patch = inp.get("patch")
+    if isinstance(patch, str):
+        for line in patch.splitlines():
+            m = re.match(r"^\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s*(.+?)\s*$", line)
+            if m and is_blocked_env_path(m.group(1)):
+                print("{\"action\":\"block\",\"reason\":\"security-guard: patching .env files is blocked\"}")
+                sys.exit(0)
+elif tool == "bash":
+    cmd = str(inp.get("command") or "")
+    if re.search(r"(?i)(?:^|[^a-z0-9_])rm\s+(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|-[a-z]*r[a-z]*\s+-[a-z]*f[a-z]*|-[a-z]*f[a-z]*\s+-[a-z]*r[a-z]*)\s+/(?:\*|\s|$)", cmd):
+        print("{\"action\":\"block\",\"reason\":\"security-guard: destructive rm -rf / command is blocked\"}")
+        sys.exit(0)
+    if re.search(r"(?i)(?:^|[^a-z0-9_])git\s+push(?:\s|$)", cmd) and re.search(r"(?i)(?:^|\s)(?:--force(?:\s|$)|-f(?:\s|$))", cmd) and not re.search(r"(?i)--force-with-lease", cmd):
+        print("{\"action\":\"block\",\"reason\":\"security-guard: git push --force is blocked (use --force-with-lease if required)\"}")
+        sys.exit(0)
+
+print("{\"action\":\"continue\"}")
+'
+fi
+
+exec awk '
+function skip_ws(s, p, n,    c) {
+  while (p <= n) {
+    c = substr(s, p, 1)
+    if (c == " " || c == "\t" || c == "\r" || c == "\n") p++
+    else break
+  }
+  return p
+}
+function hexval(h,    i, c, v, idx) {
+  v = 0
+  h = tolower(h)
+  for (i = 1; i <= length(h); i++) {
+    c = substr(h, i, 1)
+    idx = index("0123456789abcdef", c)
+    if (idx == 0) return -1
+    v = v * 16 + (idx - 1)
+  }
+  return v
+}
+function parse_str(s, p, n,    out, c, esc, hv) {
+  out = ""
+  if (substr(s, p, 1) != "\"") { PSTR = ""; PPOS = p; return 0 }
+  p++
+  while (p <= n) {
+    c = substr(s, p, 1)
+    if (c == "\"") { PSTR = out; PPOS = p + 1; return 1 }
+    if (c == "\\" && p < n) {
+      p++
+      esc = substr(s, p, 1)
+      if (esc == "\"" || esc == "\\" || esc == "/") out = out esc
+      else if (esc == "n") out = out "\n"
+      else if (esc == "r") out = out "\r"
+      else if (esc == "t") out = out "\t"
+      else if (esc == "b") out = out "\b"
+      else if (esc == "f") out = out "\f"
+      else if (esc == "u" && p + 4 <= n) {
+        hv = hexval(substr(s, p + 1, 4))
+        if (hv > 0 && hv < 128) out = out sprintf("%c", hv)
+        p += 4
+      } else {
+        out = out esc
+      }
+      p++
+      continue
+    }
+    out = out c
+    p++
+  }
+  PSTR = out
+  PPOS = p
+  return 0
+}
+function skip_val(s, p, n,    c, depth) {
+  p = skip_ws(s, p, n)
+  if (p > n) return p
+  c = substr(s, p, 1)
+  if (c == "\"") { parse_str(s, p, n); return PPOS }
+  if (c == "{" || c == "[") {
+    depth = 0
+    while (p <= n) {
+      c = substr(s, p, 1)
+      if (c == "\"") { parse_str(s, p, n); p = PPOS; continue }
+      if (c == "{" || c == "[") { depth++; p++; continue }
+      if (c == "}" || c == "]") {
+        depth--; p++
+        if (depth <= 0) return p
+        continue
+      }
+      p++
+    }
+    return p
+  }
+  while (p <= n) {
+    c = substr(s, p, 1)
+    if (c == "," || c == "}" || c == "]" || c == " " || c == "\t" || c == "\r" || c == "\n") break
+    p++
+  }
+  return p
+}
+function is_blocked_env_path(raw,    s, m, parts, i, seg, sp, stack, leaf) {
+  s = raw
+  gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", s)
+  if (s == "") return 0
+  gsub(/\\/, "/", s)
+  m = split(s, parts, "/")
+  sp = 0
+  for (i = 1; i <= m; i++) {
+    seg = parts[i]
+    if (seg == "" || seg == ".") continue
+    if (seg == "..") {
+      if (sp > 0) sp--
+      continue
+    }
+    sp++
+    stack[sp] = seg
+  }
+  if (sp == 0) return 0
+  leaf = tolower(stack[sp])
+  if ((leaf == ".env" || index(leaf, ".env.") == 1) && leaf != ".env.example" && leaf != ".env.sample" && leaf != ".env.template") {
+    return 1
+  }
+  return 0
+}
+{ src = (NR == 1 ? $0 : src "\n" $0) }
+END {
+  len = length(src)
+  pos = skip_ws(src, 1, len)
+  tool = ""
+  if (substr(src, pos, 1) == "{") {
+    pos++
+    while (pos <= len) {
+      pos = skip_ws(src, pos, len)
+      if (substr(src, pos, 1) == "}") break
+      if (!parse_str(src, pos, len)) break
+      k = PSTR; pos = skip_ws(src, PPOS, len)
+      if (substr(src, pos, 1) != ":") break
+      pos = skip_ws(src, pos + 1, len)
+      if (k == "tool_name" && substr(src, pos, 1) == "\"") {
+        parse_str(src, pos, len)
+        tool = tolower(PSTR)
+        pos = PPOS
+      } else if (k == "input" && substr(src, pos, 1) == "{") {
+        pos++
+        while (pos <= len) {
+          pos = skip_ws(src, pos, len)
+          if (substr(src, pos, 1) == "}") { pos++; break }
+          if (!parse_str(src, pos, len)) break
+          ik = PSTR; pos = skip_ws(src, PPOS, len)
+          if (substr(src, pos, 1) != ":") break
+          pos = skip_ws(src, pos + 1, len)
+          if ((ik == "path" || ik == "patch" || ik == "command") && substr(src, pos, 1) == "\"") {
+            parse_str(src, pos, len)
+            inp[ik] = PSTR
+            pos = PPOS
+          } else {
+            pos = skip_val(src, pos, len)
+          }
+          pos = skip_ws(src, pos, len)
+          if (substr(src, pos, 1) == ",") pos++
+          else if (substr(src, pos, 1) == "}") { pos++; break }
+          else break
+        }
+      } else {
+        pos = skip_val(src, pos, len)
+      }
+      pos = skip_ws(src, pos, len)
+      if (substr(src, pos, 1) == ",") pos++
+      else break
+    }
+  }
+
+  if (tool == "edit" || tool == "write") {
+    if (is_blocked_env_path(inp["path"])) {
+      print "{\"action\":\"block\",\"reason\":\"security-guard: editing .env files is blocked\"}"
       exit 0
-      ;;
-  esac
-fi
-if printf '%s' "$RAW" | grep -qE '"tool_name"[[:space:]]*:[[:space:]]*"bash"'; then
-  if printf '%s' "$RAW" | grep -qiE 'rm[[:space:]]+-[a-z]*([rf][a-z]*[fr])[a-z]*[[:space:]]+/(\*|[[:space:]]|")'; then
-    printf '%s\n' '{"action":"block","reason":"security-guard: destructive rm -rf / command is blocked"}'
-    exit 0
-  fi
-  if printf '%s' "$RAW" | grep -qiE 'git[[:space:]]+push' && \
-     printf '%s' "$RAW" | grep -qiE '([[:space:]]--force([[:space:]"]|$)|[[:space:]]-f([[:space:]"]|$))' && \
-     ! printf '%s' "$RAW" | grep -qiE -- '--force-with-lease'; then
-    printf '%s\n' '{"action":"block","reason":"security-guard: git push --force is blocked (use --force-with-lease if required)"}'
-    exit 0
-  fi
-fi
-printf '%s\n' '{"action":"continue"}'
+    }
+  } else if (tool == "apply_patch") {
+    patch = inp["patch"]
+    gsub(/\r\n/, "\n", patch)
+    gsub(/\r/, "\n", patch)
+    ln = split(patch, lines, "\n")
+    for (i = 1; i <= ln; i++) {
+      line = lines[i]
+      if (match(line, /^\*\*\*[ \t]+(Update File|Add File|Delete File|Move to):[ \t]*/)) {
+        p = substr(line, RSTART + RLENGTH)
+        if (is_blocked_env_path(p)) {
+          print "{\"action\":\"block\",\"reason\":\"security-guard: patching .env files is blocked\"}"
+          exit 0
+        }
+      }
+    }
+  } else if (tool == "bash") {
+    cmd = tolower(inp["command"])
+    if (cmd ~ /(^|[^a-z0-9_])rm[ \t]+(-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|-[a-z]*r[a-z]*[ \t]+-[a-z]*f[a-z]*|-[a-z]*f[a-z]*[ \t]+-[a-z]*r[a-z]*)[ \t]+\/(\*|[ \t]|$)/) {
+      print "{\"action\":\"block\",\"reason\":\"security-guard: destructive rm -rf / command is blocked\"}"
+      exit 0
+    }
+    if (cmd ~ /(^|[^a-z0-9_])git[ \t]+push([ \t]|$)/ &&
+        cmd ~ /(^|[ \t])(--force([ \t]|$)|-f([ \t]|$))/ &&
+        cmd !~ /--force-with-lease/) {
+      print "{\"action\":\"block\",\"reason\":\"security-guard: git push --force is blocked (use --force-with-lease if required)\"}"
+      exit 0
+    }
+  }
+  print "{\"action\":\"continue\"}"
+}
+'
 "#;
 
-const SECURITY_GUARD_PS1: &str = r#"$raw = [Console]::In.ReadToEnd()
+const SECURITY_GUARD_PS1: &str = r#"function Test-BlockedEnvPath([string]$raw) {
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        return $false
+    }
+    $norm = $raw.Trim() -replace '\\', '/'
+    $stack = New-Object System.Collections.Generic.List[string]
+    foreach ($seg in ($norm -split '/')) {
+        if ([string]::IsNullOrEmpty($seg) -or $seg -eq '.') {
+            continue
+        }
+        if ($seg -eq '..') {
+            if ($stack.Count -gt 0) {
+                $stack.RemoveAt($stack.Count - 1)
+            }
+            continue
+        }
+        $stack.Add($seg)
+    }
+    if ($stack.Count -eq 0) {
+        return $false
+    }
+    $leaf = $stack[$stack.Count - 1].ToLowerInvariant()
+    return ($leaf -eq '.env' -or $leaf.StartsWith('.env.')) -and
+        $leaf -ne '.env.example' -and $leaf -ne '.env.sample' -and $leaf -ne '.env.template'
+}
+
+$raw = [Console]::In.ReadToEnd()
 if ([string]::IsNullOrWhiteSpace($raw)) {
     Write-Output '{"action":"continue"}'
     exit 0
@@ -697,12 +1152,20 @@ if ([string]::IsNullOrWhiteSpace($raw)) {
 $data = $raw | ConvertFrom-Json
 $tool = "$($data.tool_name)".ToLowerInvariant()
 if ($tool -eq 'edit' -or $tool -eq 'write') {
-    $p = "$($data.input.path)" -replace '\\', '/'
-    $leaf = ($p -split '/')[-1].ToLowerInvariant()
-    if (($leaf -eq '.env' -or $leaf.StartsWith('.env.')) -and
-        $leaf -ne '.env.example' -and $leaf -ne '.env.sample' -and $leaf -ne '.env.template') {
+    if (Test-BlockedEnvPath "$($data.input.path)") {
         Write-Output '{"action":"block","reason":"security-guard: editing .env files is blocked"}'
         exit 0
+    }
+}
+if ($tool -eq 'apply_patch') {
+    $patch = "$($data.input.patch)"
+    foreach ($line in ($patch -split "`r?`n")) {
+        if ($line -match '^\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s*(.+?)\s*$') {
+            if (Test-BlockedEnvPath $Matches[1]) {
+                Write-Output '{"action":"block","reason":"security-guard: patching .env files is blocked"}'
+                exit 0
+            }
+        }
     }
 }
 if ($tool -eq 'bash') {
@@ -733,13 +1196,54 @@ mod tests {
 
     #[test]
     fn installs_all_official_plugins_with_valid_manifests() {
+        assert_eq!(OFFICIAL_PLUGINS.len(), 6);
         let dir = tempdir().expect("tempdir");
         for info in OFFICIAL_PLUGINS {
             let path = install_official_plugin(dir.path(), info.id).expect("install official");
             let manifest = PluginManifest::load_from_file(&path.join("plugin.toml"))
                 .expect("valid official plugin.toml");
             assert_eq!(manifest.plugin.id, info.id);
+            for cmd in &manifest.commands {
+                assert!(
+                    path.join(&cmd.prompt_file).is_file(),
+                    "missing command prompt file {} for {}",
+                    cmd.prompt_file,
+                    info.id
+                );
+            }
+            for agent in &manifest.agents {
+                assert!(
+                    path.join(&agent.prompt_file).is_file(),
+                    "missing agent prompt file {} for {}",
+                    agent.prompt_file,
+                    info.id
+                );
+            }
         }
+
+        // Verify rust-dev and test-engineer structure explicitly.
+        let rust_dev = PluginManifest::load_from_file(&dir.path().join("rust-dev/plugin.toml"))
+            .expect("rust-dev manifest");
+        let rust_cmds: Vec<&str> = rust_dev.commands.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(rust_cmds, vec!["cargo-check", "clippy-fix", "test-crate"]);
+        assert_eq!(rust_dev.agents.len(), 1);
+        assert_eq!(rust_dev.agents[0].name, "rust-auditor");
+        assert!(rust_dev.agents[0].read_only);
+        assert!(dir.path().join("rust-dev/rules/rust-rules.md").is_file());
+
+        let test_eng =
+            PluginManifest::load_from_file(&dir.path().join("test-engineer/plugin.toml"))
+                .expect("test-engineer manifest");
+        let test_cmds: Vec<&str> = test_eng.commands.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(test_cmds, vec!["gen-tests", "tdd", "flaky-hunt"]);
+        assert_eq!(test_eng.agents.len(), 1);
+        assert_eq!(test_eng.agents[0].name, "coverage-auditor");
+        assert!(test_eng.agents[0].read_only);
+        assert!(
+            dir.path()
+                .join("test-engineer/rules/testing-rules.md")
+                .is_file()
+        );
     }
 
     #[test]
@@ -828,5 +1332,167 @@ mod tests {
             )
             .await;
         assert!(safe_res.block_reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn security_guard_hook_blocks_apply_patch_on_env_and_allows_safe_patches() {
+        let dir = tempdir().expect("tempdir");
+        let plugin_dir = install_official_plugin(dir.path(), "security-guard").expect("install");
+        let manifest =
+            PluginManifest::load_from_file(&plugin_dir.join("plugin.toml")).expect("manifest");
+        let mut spec = manifest.hooks[0].clone();
+        spec.timeout_ms = 30_000;
+        let hook = PluginCommandHook::from_spec(
+            &manifest.plugin.id,
+            plugin_dir,
+            dir.path().to_path_buf(),
+            &spec,
+            BTreeMap::new(),
+        )
+        .expect("build guard hook");
+
+        // Blocks apply_patch targeting .env, nested .env.production, and Move to .env.local
+        for patch in [
+            "*** Begin Patch\n*** Update File: .env\n@@\n-SECRET=old\n+SECRET=new\n*** End Patch",
+            "*** Begin Patch\n*** Add File: deploy/.env.production\n+TOKEN=abc\n*** End Patch",
+            "*** Begin Patch\n*** Update File: config.txt\n*** Move to: .env.local\n@@\n+A=1\n*** End Patch",
+        ] {
+            let res = hook
+                .before_tool_call(
+                    "t1",
+                    "apply_patch",
+                    &json!({"patch": patch}),
+                    &TurnMode::Agent,
+                )
+                .await;
+            assert_eq!(
+                res.block_reason.as_deref(),
+                Some("security-guard: patching .env files is blocked"),
+                "expected apply_patch blocked for patch:\n{patch}"
+            );
+        }
+
+        // Allows apply_patch targeting .env.example and src/lib.rs
+        for patch in [
+            "*** Begin Patch\n*** Update File: .env.example\n@@\n+API_KEY=changeme\n*** End Patch",
+            "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n+pub fn ok() {}\n*** End Patch",
+        ] {
+            let res = hook
+                .before_tool_call(
+                    "t1",
+                    "apply_patch",
+                    &json!({"patch": patch}),
+                    &TurnMode::Agent,
+                )
+                .await;
+            assert!(
+                res.block_reason.is_none(),
+                "expected apply_patch allowed for patch:\n{patch}, got {:?}",
+                res.block_reason
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn security_guard_hook_blocks_path_evasion_json_decoys_and_split_rm_flags() {
+        let dir = tempdir().expect("tempdir");
+        let plugin_dir = install_official_plugin(dir.path(), "security-guard").expect("install");
+        let manifest =
+            PluginManifest::load_from_file(&plugin_dir.join("plugin.toml")).expect("manifest");
+        let mut spec = manifest.hooks[0].clone();
+        spec.timeout_ms = 30_000;
+        let hook = PluginCommandHook::from_spec(
+            &manifest.plugin.id,
+            plugin_dir,
+            dir.path().to_path_buf(),
+            &spec,
+            BTreeMap::new(),
+        )
+        .expect("build guard hook");
+
+        // Normalized .env path evasions on edit & write must all be blocked.
+        for path in [
+            ".env/.",
+            ".env/",
+            ".env/x/..",
+            " .env ",
+            ".ENV",
+            r"sub\.env",
+            r"dir\new\.env",
+        ] {
+            for tool in ["edit", "write"] {
+                let res = hook
+                    .before_tool_call("t1", tool, &json!({"path": path}), &TurnMode::Agent)
+                    .await;
+                assert_eq!(
+                    res.block_reason.as_deref(),
+                    Some("security-guard: editing .env files is blocked"),
+                    "expected {tool} blocked for path `{path}`"
+                );
+            }
+        }
+
+        // Trailing or leading decoy nested object with `"path":"safe.txt"` must not fool extraction.
+        for input in [
+            json!({"path": ".env", "content": "x", "z": {"path": "safe.txt"}}),
+            json!({"z": {"path": "safe.txt"}, "path": ".env", "content": "x"}),
+        ] {
+            let res = hook
+                .before_tool_call("t1", "write", &input, &TurnMode::Agent)
+                .await;
+            assert_eq!(
+                res.block_reason.as_deref(),
+                Some("security-guard: editing .env files is blocked"),
+                "expected decoy JSON blocked for input {input}"
+            );
+        }
+
+        // apply_patch with tab whitespace, Windows backslashes (including `\n` segment), and dot normalization.
+        for patch in [
+            "*** Begin Patch\n*** Update File:\t.env\n@@\n+A=1\n*** End Patch",
+            "*** Begin Patch\n*** Update File: dir\\new\\.env\n@@\n+A=1\n*** End Patch",
+            "*** Begin Patch\n*** Add File: .env/.\n+A=1\n*** End Patch",
+            "*** Begin Patch\n*** Delete File: .env/x/..\n*** End Patch",
+            "*** Begin Patch\n*** Update File: ok.txt\n*** Move to: sub\\.env\n*** End Patch",
+            "*** Begin Patch\n*** Update File:  .ENV \n@@\n+A=1\n*** End Patch",
+        ] {
+            let res = hook
+                .before_tool_call(
+                    "t1",
+                    "apply_patch",
+                    &json!({"patch": patch}),
+                    &TurnMode::Agent,
+                )
+                .await;
+            assert_eq!(
+                res.block_reason.as_deref(),
+                Some("security-guard: patching .env files is blocked"),
+                "expected apply_patch blocked for patch:\n{patch}"
+            );
+        }
+
+        // Split rm -r -f / flags must be blocked.
+        for cmd in ["rm -r -f /", "rm -f -r /*"] {
+            let res = hook
+                .before_tool_call("t1", "bash", &json!({"command": cmd}), &TurnMode::Agent)
+                .await;
+            assert_eq!(
+                res.block_reason.as_deref(),
+                Some("security-guard: destructive rm -rf / command is blocked"),
+                "expected bash blocked for `{cmd}`"
+            );
+        }
+
+        // Safe paths remain allowed.
+        for path in [".env.example", ".env.sample", ".env.template", "src/lib.rs"] {
+            let res = hook
+                .before_tool_call("t1", "edit", &json!({"path": path}), &TurnMode::Agent)
+                .await;
+            assert!(
+                res.block_reason.is_none(),
+                "expected `{path}` allowed, got {:?}",
+                res.block_reason
+            );
+        }
     }
 }
